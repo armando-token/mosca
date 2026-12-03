@@ -1,0 +1,55 @@
+[subgraph]
+primary_side = "right"
+extract_families = ["ALPN", "KC", "APL", "MBON"]
+mbon_target_patterns = ["MBON-a'3", "MBON09", "MBON17"]
+
+[encoder]
+grid_rows = 4
+grid_cols = 4
+hist_bins = 4
+edge_bins = 8
+feature_dim = 128
+projection_seeds = [101, 202, 303]
+
+[novelty]
+active_fraction = 0.08
+h_min = 0.10
+gamma = 0.50
+rho = 0.01
+cosine_fifo_size = 32
+session_families = [
+  "first_seen",
+  "repeat",
+  "similar_new",
+  "same_changed_view",
+  "background_change",
+  "two_new_close",
+  "occluded",
+  "lighting_only",
+]
+
+[scheduler]
+queue_capacity = 3
+queue_capacity_bounds = [1, 4]
+ttl_s = 2.0
+cooldown_s = 1.5
+theta_high = 0.65
+theta_low = 0.35
+reflex_lane = "REFLEX_ALERT"
+vlm_lane = "VLM_QUEUE"
+
+[backends]
+default_backend = "stub_virtual"
+wallclock_hz = 20
+wallclock_duration_s = 60.0
+local_vlm_min_free_ram_mb = 3500
+local_vlm_min_free_disk_gb = 10.0
+local_vlm_max_tokens = 64
+local_vlm_image_size = 224
+local_vlm_smoke_images = 3
+
+[cx_compass]
+dt_s = 0.02
+traj_duration_s = 30.0
+n_wedges = 8
+relocalize_thresh_deg = 10.0

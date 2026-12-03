@@ -1,0 +1,4 @@
+{"case_id":"c_dev_01","session_id":"s_dev_01","split":"dev","family":"looming","template_id":"tpl_dev_loom_1","seed":"1001","asset_hash":"ah_dev_01","metadata":{"speed":1.2,"size":10}}
+{"case_id":"c_cal_01","session_id":"s_cal_01","split":"calibration","family":"looming","template_id":"tpl_cal_loom_1","seed":"2001","asset_hash":"ah_cal_01","metadata":{"speed":1.4,"size":12}}
+{"case_id":"c_hold_01","session_id":"s_hold_01","split":"holdout","family":"looming","template_id":"tpl_hold_loom_1","seed":"3001","asset_hash":"ah_hold_01","metadata":{"speed":1.6,"size":14}}
+{"case_id":"c_hold_02","session_id":"s_hold_02","split":"holdout","family":"translation","template_id":"tpl_hold_trans_1","seed":"3002","asset_hash":"ah_hold_02","metadata":{"speed":1.6,"dx":2.0}}

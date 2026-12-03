@@ -1,0 +1,4 @@
+{"case_id":"c_dev_01","label_class":1,"event_onset_ns":100000000,"event_offset_ns":500000000}
+{"case_id":"c_cal_01","label_class":1,"event_onset_ns":120000000,"event_offset_ns":520000000}
+{"case_id":"c_hold_01","label_class":1,"event_onset_ns":150000000,"event_offset_ns":550000000}
+{"case_id":"c_hold_02","label_class":0,"event_onset_ns":null,"event_offset_ns":null}

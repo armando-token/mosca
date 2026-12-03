@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.24,<2.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mosca-loca"
+version = "0.1.0"
+description = "Connectome-grounded benchmarks on Apple Silicon Mac Mini: CONNECTOME-FACTORY, DROSOPHILA-WAKE, and MB-GOVERNOR"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "numpy>=1.26,<2.2",
+    "scipy>=1.11,<1.15",
+    "pyarrow>=15.0,<19.0",
+    "opencv-python-headless>=4.9,<4.12",
+    "scikit-learn>=1.4,<1.7",
+]
+
+[project.optional-dependencies]
+vlm = [
+    "mlx-vlm>=0.1.0",
+]
+
+[project.scripts]
+mosca = "mosca.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0,<9.0",
+    "pytest-timeout>=2.3,<3.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mosca"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+timeout = 60

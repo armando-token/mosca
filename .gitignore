@@ -1,0 +1,30 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# C99 build / temp artifacts
+*.o
+*.so
+*.dylib
+*.out
+*.tmp.*
+*.part
+
+# Data & runtime outputs
+runs/
+data/raw/sha256/
+data/raw/*.part
+data/raw/downloads.jsonl
+data/raw/tmp/
+data/derived/*.parquet
+data/derived/*.json
+data/derived/subgraphs/
+
+# OS files
+.DS_Store

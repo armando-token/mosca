@@ -1,0 +1,175 @@
+[general]
+master_seed = 20261203
+arrow_batch_size = 32768
+max_rss_mb = 2500
+thread_limit = 1
+heartbeat_interval_s = 10.0
+
+[data_sources]
+shiu_repo = "https://github.com/philshiu/Drosophila_brain_model"
+shiu_commit = "91bdd1e7dcf193f3e7ca5a8933497fcef63b7960"
+shiu_connectivity_file = "Connectivity_783.parquet"
+shiu_completeness_file = "Completeness_783.csv"
+
+annotations_repo = "https://github.com/flyconnectome/flywire_annotations"
+annotations_tag = "v3.2.0"
+annotations_commit = "a83b2776d60d5764cef36b927f5f9679c16c47a2"
+annotations_file = "supplemental_files/Supplemental_file1_neuron_annotations.tsv"
+
+zenodo_record = "10676866"
+zenodo_connections_file = "proofread_connections_783.feather"
+zenodo_connections_md5 = "f48f972d262323a102aed49af1396b8a"
+zenodo_root_ids_file = "proofread_root_ids_783.npy"
+zenodo_root_ids_md5 = "e0e6c19732fd8c7a4e39a2d170105421"
+
+smolvlm_repo = "mlx-community/SmolVLM2-500M-Video-Instruct-mlx"
+smolvlm_commit = "fa57db46815177fbdfd65cc85a2b3416a8332268"
+
+[download]
+max_retries = 3
+backoff_s = [2.0, 4.0, 8.0]
+connect_timeout_s = 15.0
+read_timeout_s = 120.0
+
+[sign_policy]
+default_policy = "conservative_nt"
+sensitivity_policy = "shiu_glu_inhibitory"
+top_nt_conf_threshold = 0.50
+
+[[sign_policy.glutamate_overrides]]
+name = "lpi_to_t4_t5_glucl"
+pre_cell_types = ["LPi"]
+post_cell_types = ["T4a", "T4b", "T4c", "T4d", "T5a", "T5b", "T5c", "T5d"]
+sign = -1
+citation = "Mauss et al. 2015, Cell 162(2):351-362 (GluCl-mediated motion opponency)"
+
+[[sign_policy.glutamate_overrides]]
+name = "apl_feedback_inhibition"
+pre_cell_types = ["APL"]
+post_cell_types = ["KC"]
+sign = -1
+citation = "Lin et al. 2014, Nat Neurosci 17(4):559-568 (APL inhibitory feedback)"
+
+[benchmark]
+warmup_ops = 20
+rounds = 3
+min_ops_smoke = 30
+min_ops_standard = 200
+
+[profiles.smoke]
+workers = 1
+factory_level_a_dev = 12
+factory_level_a_cal = 18
+factory_level_a_holdout = 24
+factory_level_b_cal = 12
+factory_level_b_holdout = 24
+factory_level_b_stress = 12
+factory_level_b_frames = 20
+factory_level_b_fps = 20
+factory_level_b_size = 96
+factory_rewire_seeds = 1
+factory_replays = 2
+wake_sessions_cal = 3
+wake_sessions_holdout = 6
+wake_sessions_stress = 3
+wake_session_duration_s = 10.0
+wake_min_novel_eps_holdout = 18
+wake_rewire_seeds = 1
+wake_proj_seeds = 1
+wake_cx_trajectories = 6
+wake_replays = 2
+governor_traces_cal = 16
+governor_traces_holdout = 24
+governor_traces_stress = 12
+governor_toy_tasks = 4
+governor_rewire_seeds = 1
+governor_session_loads = [1, 4]
+bootstrap_resamples = 200
+min_family_n = 3
+total_timeout_s = 600
+
+[profiles.smoke.stage_timeouts_s]
+env = 120
+factory = 240
+wake = 240
+governor = 240
+compare = 120
+
+[profiles.standard]
+workers = 1
+factory_level_a_dev = 120
+factory_level_a_cal = 180
+factory_level_a_holdout = 360
+factory_level_b_cal = 120
+factory_level_b_holdout = 240
+factory_level_b_stress = 120
+factory_level_b_frames = 30
+factory_level_b_fps = 20
+factory_level_b_size = 96
+factory_rewire_seeds = 10
+factory_replays = 5
+wake_sessions_cal = 18
+wake_sessions_holdout = 36
+wake_sessions_stress = 12
+wake_session_duration_s = 30.0
+wake_min_novel_eps_holdout = 180
+wake_rewire_seeds = 10
+wake_proj_seeds = 2
+wake_cx_trajectories = 36
+wake_replays = 5
+governor_traces_cal = 120
+governor_traces_holdout = 360
+governor_traces_stress = 80
+governor_toy_tasks = 18
+governor_rewire_seeds = 5
+governor_session_loads = [1, 8, 32]
+bootstrap_resamples = 2000
+min_family_n = 10
+total_timeout_s = 20700
+
+[profiles.standard.stage_timeouts_s]
+env = 3600
+factory = 5400
+wake = 5400
+governor = 4500
+compare = 1800
+
+[profiles.extended]
+workers = 2
+min_ram_gb_for_2_workers = 16
+factory_level_a_dev = 120
+factory_level_a_cal = 240
+factory_level_a_holdout = 480
+factory_level_b_cal = 180
+factory_level_b_holdout = 360
+factory_level_b_stress = 180
+factory_level_b_frames = 40
+factory_level_b_fps = 25
+factory_level_b_size = 96
+factory_rewire_seeds = 20
+factory_replays = 10
+wake_sessions_cal = 24
+wake_sessions_holdout = 48
+wake_sessions_stress = 18
+wake_session_duration_s = 45.0
+wake_min_novel_eps_holdout = 240
+wake_rewire_seeds = 15
+wake_proj_seeds = 3
+wake_cx_trajectories = 72
+wake_replays = 10
+governor_traces_cal = 180
+governor_traces_holdout = 480
+governor_traces_stress = 120
+governor_toy_tasks = 24
+governor_rewire_seeds = 10
+governor_session_loads = [1, 8, 32, 64]
+bootstrap_resamples = 5000
+min_family_n = 10
+total_timeout_s = 27000
+
+[profiles.extended.stage_timeouts_s]
+env = 3600
+factory = 7200
+wake = 7200
+governor = 7200
+compare = 1800

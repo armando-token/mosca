@@ -1,0 +1,45 @@
+[stats]
+ci_alpha = 0.05
+holm_bonferroni = true
+equivalence_margin_default = 0.05
+
+[factory]
+f03_delta_ba_min = 0.10
+f03_ci_lower_min = 0.0
+f04_ba_min = 0.80
+f04_recall_min = 0.85
+f04_fpr_max = 0.15
+f04_baseline_margin = -0.05
+f05_c99_parity_exact = 1.0
+f05_float_fixed_min = 0.95
+f06_min_fps = 15.0
+
+[wake]
+w01_coverage_min = 0.85
+w01_call_reduction_min = 0.20
+w01_coverage_loss_max = 0.05
+w03_max_lost_alerts = 0
+w03_p95_ratio_max = 1.20
+w06_circular_mae_max_deg = 10.0
+w06_relocalization_max_s = 2.0
+
+[governor]
+m02_loop_recall_min = 0.90
+m02_false_pause_max = 0.05
+m02_productive_retry_accept_min = 0.95
+m03_wasted_step_reduction_min = 0.20
+m03_false_pause_degradation_max = 0.02
+m06_fixed_ref_parity_exact = 1.0
+m06_float_fixed_min = 0.95
+m06_p95_max_ms = 5.0
+
+[compare.rubric_weights]
+quality = 0.30
+wiring = 0.25
+stability = 0.20
+reconstruction = 0.15
+mac_cost = 0.10
+
+[compare]
+sensitivity_shift = 0.05
+sensitivity_axes = ["quality", "wiring", "stability"]

@@ -1,0 +1,39 @@
+[subgraph]
+primary_side = "right"
+cache_namespace = "mb_governor_v1"
+extract_families = ["ALPN", "KC", "APL", "MBON"]
+
+[encoder]
+feature_dim = 64
+delta_bins = [-1.0, 0.0, 0.05, 0.25, 0.5]
+excluded_id_fields = ["session_id", "seed", "template_id", "stalled", "productive_steps_remaining"]
+
+[policy]
+active_fraction = 0.10
+q_shift = 10
+q_fallback_shift = 9
+habituation_decay = 0.80
+progress_recovery = 0.25
+h_min = 0.05
+target_false_pause_rate = 0.05
+decisions = ["CONTINUE", "PAUSE_LOOP", "REVIEW_NOVELTY"]
+
+[baselines]
+cycle_k_max = 4
+cosine_windows = [8, 20]
+
+[tasks]
+trace_families = [
+  "exact_loop",
+  "structural_loop",
+  "productive_retry",
+  "ambiguous_delayed",
+  "robustness",
+  "novelty_optional",
+]
+toy_task_types = ["record_sort", "csv_transform", "expr_parser"]
+
+[sessions]
+ttl_s = 30.0
+max_sessions = 64
+transport_tracks = ["in_process", "local_ipc"]
