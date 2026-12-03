@@ -7,6 +7,7 @@ name = "mosca-loca"
 version = "0.1.0"
 description = "Connectome-grounded benchmarks on Apple Silicon Mac Mini: CONNECTOME-FACTORY, DROSOPHILA-WAKE, and MB-GOVERNOR"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11,<3.12"
 dependencies = [
     "numpy>=1.26,<2.2",

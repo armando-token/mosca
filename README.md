@@ -11,6 +11,7 @@
 [![Apple Silicon](https://img.shields.io/badge/Platform-Apple%20Silicon%20(arm64)-111827?style=for-the-badge&logo=apple&logoColor=white)](reports/mb-warehouse-20261203T103830Z/reproducer.md)
 [![Verification](https://img.shields.io/badge/Audit-Gate%201%20%26%20Gate%202%20PASS-14B8A6?style=for-the-badge)](reports/mb-warehouse-20261203T103830Z/verdict.md)
 [![Hardware](https://img.shields.io/badge/Arduino%20UNO%20Q-Pending%20Hardware-D96B27?style=for-the-badge)](demo/README.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
 <p>
   <a href="#overview">Overview</a> •
@@ -298,5 +299,6 @@ uv run --locked mosca warehouse report --run-id wh-local --profile smoke
 
 ## Citations & Licenses
 
+- **Project Code:** Released under the [MIT License](LICENSE).
 - **FlyWire v783 Connectivity (`Connectivity_783.parquet`, `Completeness_783.csv`):** Shiu et al. (2024), *Nature* — `philshiu/Drosophila_brain_model` (Code: MIT; Dataset: CC-BY-4.0).
 - **FlyWire v783 Neuron Annotations (`Supplemental_file1_neuron_annotations.tsv`):** Schlegel et al. (2024), *Nature* — `flyconnectome/flywire_annotations` v3.2.0 (Dataset: CC-BY-4.0).
