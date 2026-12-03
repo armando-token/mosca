@@ -184,6 +184,81 @@ def validate_resume_checkpoint(
     return True, "valid"
 
 
+def validate_unit_checkpoint(
+    checkpoint_path: Path,
+    *,
+    expected_code_sha: str,
+    expected_config_hash: str,
+    expected_dataset_lock_hash: str,
+    expected_scenario_hash: str,
+    expected_input_hashes: dict[str, str] | None = None,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Validate a per-world/arm checkpoint file for `--resume`."""
+    if not checkpoint_path.is_file():
+        return False, "missing_checkpoint", None
+    try:
+        data = read_json(checkpoint_path)
+    except CorruptArtifactError as exc:
+        return False, f"corrupt_checkpoint:{exc}", None
+
+    if not bool(data.get("completed_events_ok", False)):
+        return False, "incomplete_events", None
+    if str(data.get("code_sha", "")) != expected_code_sha:
+        return False, "code_sha_mismatch", None
+    if str(data.get("config_hash", "")) != expected_config_hash:
+        return False, "config_hash_mismatch", None
+    if str(data.get("dataset_lock_hash", "")) != expected_dataset_lock_hash:
+        return False, "dataset_lock_hash_mismatch", None
+    if str(data.get("scenario_hash", "")) != expected_scenario_hash:
+        return False, "scenario_hash_mismatch", None
+    stored_inputs = dict(data.get("input_hashes") or {})
+    for key, val in (expected_input_hashes or {}).items():
+        if stored_inputs.get(key) != val:
+            return False, f"input_hash_mismatch:{key}", None
+    return True, "valid", data
+
+
+class SignalInterruptFlag:
+    """Context manager trapping SIGINT/SIGTERM into an inspectable flag and restoring handlers on exit."""
+
+    def __init__(self) -> None:
+        self.interrupted = False
+        self.signal_name: str | None = None
+        self._prev_sigint: Any = None
+        self._prev_sigterm: Any = None
+
+    def _handle(self, signum: int, _frame: Any) -> None:
+        self.interrupted = True
+        try:
+            self.signal_name = signal.Signals(signum).name
+        except Exception:
+            self.signal_name = str(signum)
+
+    def __enter__(self) -> "SignalInterruptFlag":
+        try:
+            self._prev_sigint = signal.getsignal(signal.SIGINT)
+            self._prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGINT, self._handle)
+            signal.signal(signal.SIGTERM, self._handle)
+        except ValueError:
+            # Non-main thread cannot install signal handlers
+            self._prev_sigint = None
+            self._prev_sigterm = None
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._prev_sigint is not None:
+            try:
+                signal.signal(signal.SIGINT, self._prev_sigint)
+            except Exception:
+                pass
+        if self._prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, self._prev_sigterm)
+            except Exception:
+                pass
+
+
 def _write_heartbeat(
     heartbeat_path: Path,
     *,
@@ -381,70 +456,81 @@ def run_command_with_timeout(
     last_hb = -heartbeat_interval_s
     timed_out = False
 
-    while True:
-        now = time.monotonic()
-        elapsed = now - t0
-        if heartbeat_path is not None and (now - last_hb) >= heartbeat_interval_s:
-            _write_heartbeat(
-                heartbeat_path,
-                run_id=run_id,
-                stage=stage,
-                pid=proc.pid,
-                state="running",
-                elapsed_s=elapsed,
-            )
-            last_hb = now
-
-        ret = proc.poll()
-        if ret is not None:
-            stdout, stderr = proc.communicate()
-            if heartbeat_path is not None:
+    try:
+        while True:
+            now = time.monotonic()
+            elapsed = now - t0
+            if heartbeat_path is not None and (now - last_hb) >= heartbeat_interval_s:
                 _write_heartbeat(
                     heartbeat_path,
                     run_id=run_id,
                     stage=stage,
                     pid=proc.pid,
-                    state="finished",
-                    elapsed_s=time.monotonic() - t0,
-                )
-            return ret, False, stdout, stderr
-
-        if elapsed >= timeout_s:
-            timed_out = True
-            if heartbeat_path is not None:
-                _write_heartbeat(
-                    heartbeat_path,
-                    run_id=run_id,
-                    stage=stage,
-                    pid=proc.pid,
-                    state="timeout_sigterm",
+                    state="running",
                     elapsed_s=elapsed,
                 )
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                stdout, stderr = proc.communicate(timeout=grace_s)
-                return proc.returncode, timed_out, stdout, stderr
-            except subprocess.TimeoutExpired:
+                last_hb = now
+
+            ret = proc.poll()
+            if ret is not None:
+                stdout, stderr = proc.communicate()
                 if heartbeat_path is not None:
                     _write_heartbeat(
                         heartbeat_path,
                         run_id=run_id,
                         stage=stage,
                         pid=proc.pid,
-                        state="timeout_sigkill",
+                        state="finished",
                         elapsed_s=time.monotonic() - t0,
                     )
+                return ret, False, stdout, stderr
+
+            if elapsed >= timeout_s:
+                timed_out = True
+                if heartbeat_path is not None:
+                    _write_heartbeat(
+                        heartbeat_path,
+                        run_id=run_id,
+                        stage=stage,
+                        pid=proc.pid,
+                        state="timeout_sigterm",
+                        elapsed_s=elapsed,
+                    )
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    os.killpg(proc.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-                stdout, stderr = proc.communicate()
-                return proc.returncode, timed_out, stdout, stderr
+                try:
+                    stdout, stderr = proc.communicate(timeout=grace_s)
+                    return proc.returncode, timed_out, stdout, stderr
+                except subprocess.TimeoutExpired:
+                    if heartbeat_path is not None:
+                        _write_heartbeat(
+                            heartbeat_path,
+                            run_id=run_id,
+                            stage=stage,
+                            pid=proc.pid,
+                            state="timeout_sigkill",
+                            elapsed_s=time.monotonic() - t0,
+                        )
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    stdout, stderr = proc.communicate()
+                    return proc.returncode, timed_out, stdout, stderr
 
-        time.sleep(min(0.1, max(0.01, heartbeat_interval_s / 10.0)))
+            time.sleep(min(0.1, max(0.01, heartbeat_interval_s / 10.0)))
+    except KeyboardInterrupt:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=min(2.0, grace_s))
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+        raise
 
 
 def _run_stage_subprocess(

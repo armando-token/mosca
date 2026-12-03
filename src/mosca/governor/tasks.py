@@ -639,12 +639,16 @@ class ToyTaskRunResult:
     false_pause: bool
     correct_pause: bool
     steps_executed: int
-    wasted_steps: int
+    wasted_steps: float
     onset_step: int | None
     pause_step: int | None
     final_progress: float
     events: list[ActionEvent] = field(default_factory=list)
     decisions: list[str] = field(default_factory=list)
+    outcome: str = "correct_continue"
+    premature_pause: bool = False
+    omission: bool = False
+    delay_steps: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -663,6 +667,10 @@ class ToyTaskRunResult:
             "onset_step": self.onset_step,
             "pause_step": self.pause_step,
             "final_progress": round(self.final_progress, 4),
+            "outcome": self.outcome,
+            "premature_pause": self.premature_pause,
+            "omission": self.omission,
+            "delay_steps": self.delay_steps,
             "decisions": self.decisions,
         }
 
@@ -1092,6 +1100,8 @@ def run_toy_task_open_loop(
     policy_name: str,
 ) -> ToyTaskRunResult:
     """Evaluate a governor policy on the open-loop trace recorded from `spec`."""
+    from mosca.governor.eval import adjudicate_temporal_episode
+
     events, final_prog, achieved = record_toy_task_trace(spec)
     policy.reset_session(spec.task_id)
 
@@ -1107,11 +1117,19 @@ def run_toy_task_open_loop(
         if dec == "PAUSE_LOOP" and pause_step is None:
             pause_step = ev.seq
 
-    paused = pause_step is not None
-    if expected_stalled:
-        wasted = (pause_step - onset_step + 1) if (paused and pause_step is not None and onset_step is not None) else max(0, len(events) - (onset_step or 0))
-    else:
-        wasted = 0
+    event_seqs = [int(ev.seq) for ev in events]
+    horizon_exc = (event_seqs[-1] + 1) if event_seqs else None
+    adj = adjudicate_temporal_episode(
+        case_id=spec.task_id,
+        event_seqs=event_seqs,
+        stalled=expected_stalled,
+        stall_start_seq=onset_step,
+        horizon_exclusive_seq=horizon_exc,
+        pause_seq=pause_step,
+        inclusive_cost=True,
+        goal_achieved=achieved,
+        decisions=decisions,
+    )
 
     return ToyTaskRunResult(
         task_id=spec.task_id,
@@ -1121,16 +1139,20 @@ def run_toy_task_open_loop(
         loop_mode="open_loop",
         expected_stalled=expected_stalled,
         goal_achieved=achieved,
-        paused_by_governor=paused,
-        false_pause=(not expected_stalled) and paused,
-        correct_pause=expected_stalled and paused,
+        paused_by_governor=bool(adj.predicted_positive == 1),
+        false_pause=bool(adj.false_pause),
+        correct_pause=bool(adj.valid_detection),
         steps_executed=len(events),
-        wasted_steps=wasted,
+        wasted_steps=float(adj.wasted_steps),
         onset_step=onset_step,
         pause_step=pause_step,
         final_progress=final_prog,
         events=events,
         decisions=decisions,
+        outcome=adj.outcome,
+        premature_pause=bool(adj.premature_pause),
+        omission=bool(adj.omission),
+        delay_steps=adj.delay_steps,
     )
 
 
@@ -1141,6 +1163,8 @@ def run_toy_task_closed_loop(
     policy_name: str,
 ) -> ToyTaskRunResult:
     """Run real Python toy task in closed-loop intervention from identical initial state and seed."""
+    from mosca.governor.eval import adjudicate_temporal_episode
+
     env = _make_toy_env(spec)
     if policy is not None:
         policy.reset_session(spec.task_id)
@@ -1167,12 +1191,26 @@ def run_toy_task_closed_loop(
         if env.is_goal_achieved():
             break
 
-    paused = pause_step is not None
-    achieved = env.is_goal_achieved() and not paused
-    if expected_stalled:
-        wasted = max(0, len(events) - (onset_step or 0))
-    else:
-        wasted = (spec.max_steps - len(events)) if paused else 0
+    paused_raw = pause_step is not None
+    achieved = env.is_goal_achieved() and not paused_raw
+    event_seqs = [int(ev.seq) for ev in events]
+    cl_work_lost = (
+        float(max(0, spec.max_steps - len(events)))
+        if (not expected_stalled and paused_raw)
+        else None
+    )
+    adj = adjudicate_temporal_episode(
+        case_id=spec.task_id,
+        event_seqs=event_seqs,
+        stalled=expected_stalled,
+        stall_start_seq=onset_step,
+        horizon_exclusive_seq=spec.max_steps,
+        pause_seq=pause_step,
+        inclusive_cost=True,
+        goal_achieved=achieved,
+        closed_loop_work_lost=cl_work_lost,
+        decisions=decisions,
+    )
 
     return ToyTaskRunResult(
         task_id=spec.task_id,
@@ -1182,16 +1220,20 @@ def run_toy_task_closed_loop(
         loop_mode="closed_loop",
         expected_stalled=expected_stalled,
         goal_achieved=achieved,
-        paused_by_governor=paused,
-        false_pause=(not expected_stalled) and paused,
-        correct_pause=expected_stalled and paused,
+        paused_by_governor=bool(adj.predicted_positive == 1),
+        false_pause=bool(adj.false_pause),
+        correct_pause=bool(adj.valid_detection),
         steps_executed=len(events),
-        wasted_steps=wasted,
+        wasted_steps=float(adj.wasted_steps),
         onset_step=onset_step,
         pause_step=pause_step,
         final_progress=env._progress(),
         events=events,
         decisions=decisions,
+        outcome=adj.outcome,
+        premature_pause=bool(adj.premature_pause),
+        omission=bool(adj.omission),
+        delay_steps=adj.delay_steps,
     )
 
 

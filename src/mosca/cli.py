@@ -38,6 +38,11 @@ CLI_EXAMPLES = """Examples:
   mosca run --sequence factory,wake,governor,compare --profile smoke --run-id smoke-01
   mosca run --sequence factory,wake,governor,compare --profile standard --run-id std-01 --resume
   mosca compare --run-id std-01
+  mosca governor audit --run-id wh-01
+  mosca governor qualify --profile standard --run-id wh-01 --offline
+  mosca warehouse run --profile smoke --run-id wh-01 --offline
+  mosca warehouse report --run-id wh-01
+  mosca warehouse demo --replay reports/wh-01/replays/solved_deadlock.jsonl
 """
 
 
@@ -169,6 +174,60 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional profile override (inferred from pipeline_status.json if present)",
     )
+
+    # mosca governor
+    p_gov = sub.add_parser("governor", help="Governor temporal audit (Phase A) and Trace Bank v2 qualification (Phase B)")
+    gov_sub = p_gov.add_subparsers(dest="governor_command", required=True)
+
+    p_gov_audit = gov_sub.add_parser("audit", help="Audit legacy governor run with corrected temporal adjudicator")
+    p_gov_audit.add_argument("--run-id", default=None, help="Output run identifier under runs/<run_id>/")
+    p_gov_audit.add_argument(
+        "--legacy-run-id",
+        default="macmini-std-20261203T081129Z",
+        help="Legacy run identifier under runs/<legacy_run_id>/ (default: macmini-std-20261203T081129Z)",
+    )
+
+    p_gov_qual = gov_sub.add_parser("qualify", help="Run Phase B Trace Bank v2 M02-M06 qualification")
+    p_gov_qual.add_argument(
+        "--profile",
+        choices=("smoke", "standard", "extended"),
+        default="standard",
+        help="Qualification profile (default: standard)",
+    )
+    p_gov_qual.add_argument("--run-id", default=None, help="Run identifier under runs/<run_id>/")
+    p_gov_qual.add_argument("--offline", action="store_true", help="Run strictly offline using local cache")
+    p_gov_qual.add_argument("--resume", action="store_true", help="Resume from valid completed stage checkpoint")
+    p_gov_qual.add_argument("--max-duration-s", type=float, default=None, help="Optional max wall duration in seconds")
+
+    # mosca warehouse
+    p_wh = sub.add_parser("warehouse", help="Warehouse fleet simulator evaluation, R5 reports, and decoupled demo")
+    wh_sub = p_wh.add_subparsers(dest="warehouse_command", required=True)
+
+    p_wh_run = wh_sub.add_parser("run", help="Run Phase D warehouse fleet evaluation across arms P0-P5")
+    p_wh_run.add_argument(
+        "--profile",
+        choices=("smoke", "standard", "extended"),
+        default="smoke",
+        help="Evaluation profile (default: smoke)",
+    )
+    p_wh_run.add_argument("--run-id", default=None, help="Run identifier under runs/<run_id>/")
+    p_wh_run.add_argument("--offline", action="store_true", help="Run strictly offline using local cache")
+    p_wh_run.add_argument("--resume", action="store_true", help="Resume from valid per-world/arm checkpoints")
+    p_wh_run.add_argument("--max-duration-s", type=float, default=None, help="Optional max wall duration in seconds")
+
+    p_wh_rep = wh_sub.add_parser("report", help="Aggregate R5 artifacts, verdict.md, and decision report")
+    p_wh_rep.add_argument("--run-id", required=True, help="Run identifier under runs/<run_id>/")
+    p_wh_rep.add_argument(
+        "--profile",
+        choices=("smoke", "standard", "extended"),
+        default=None,
+        help="Optional profile override",
+    )
+
+    p_wh_demo = wh_sub.add_parser("demo", help="Launch decoupled deterministic warehouse replay viewer")
+    p_wh_demo.add_argument("--replay", type=Path, required=True, help="Path to decoupled replay JSONL file")
+    p_wh_demo.add_argument("--speed", type=float, default=1.0, help="Playback speed multiplier (default: 1.0)")
+    p_wh_demo.add_argument("--export-html", type=Path, default=None, help="Optional static HTML export path")
 
     return parser
 
@@ -328,6 +387,111 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0 if out_dict.get("execution_status") == "complete" else 2
 
 
+def _cmd_governor_audit(args: argparse.Namespace) -> int:
+    from mosca.governor.eval import run_legacy_audit
+
+    root = find_repo_root()
+    run_id = args.run_id or _default_run_id()
+    legacy_dir = root / "runs" / args.legacy_run_id
+    if not legacy_dir.exists():
+        print(
+            json.dumps({"error": f"Legacy run directory not found: {legacy_dir}"}, indent=2),
+            file=sys.stderr,
+        )
+        return 1
+    out_path = root / "runs" / run_id / "governor_audit" / "legacy_audit.json"
+    res = run_legacy_audit(legacy_dir, out_path, repo_root=root)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def _cmd_governor_qualify(args: argparse.Namespace) -> int:
+    from mosca.governor.candidates import run_governor_qualify
+
+    root = find_repo_root()
+    run_id = args.run_id or _default_run_id()
+    res = run_governor_qualify(
+        profile=args.profile,
+        run_id=run_id,
+        offline=bool(args.offline),
+        resume=bool(args.resume),
+        max_duration_s=args.max_duration_s,
+        repo_root=root,
+    )
+    print(json.dumps(res, indent=2))
+    reasons = list(res.get("pending_reasons") or [])
+    if any(r.startswith("max_duration") or r.startswith("signal:") for r in reasons):
+        return 2
+    if res.get("execution_status") == "blocked":
+        return 2
+    return 0
+
+
+def _cmd_warehouse_run(args: argparse.Namespace) -> int:
+    from mosca.warehouse.evaluate import run_warehouse_eval
+
+    root = find_repo_root()
+    run_id = args.run_id or _default_run_id()
+    res = run_warehouse_eval(
+        profile=args.profile,
+        run_id=run_id,
+        offline=bool(args.offline),
+        resume=bool(args.resume),
+        max_duration_s=args.max_duration_s,
+        repo_root=root,
+    )
+    print(json.dumps(res, indent=2))
+    reasons = list(res.get("pending_reasons") or [])
+    if any(r.startswith("max_duration") or r.startswith("signal:") or r.startswith("policy_timeouts:") for r in reasons):
+        return 2
+    if res.get("execution_status") == "blocked":
+        return 2
+    return 0
+
+
+def _cmd_warehouse_report(args: argparse.Namespace) -> int:
+    from mosca.warehouse.evaluate import build_warehouse_report
+
+    root = find_repo_root()
+    res = build_warehouse_report(
+        run_id=args.run_id,
+        profile=args.profile,
+        repo_root=root,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def _cmd_warehouse_demo(args: argparse.Namespace) -> int:
+    try:
+        mod = importlib.import_module("mosca.warehouse.demo_viewer")
+    except ModuleNotFoundError:
+        payload = {
+            "execution_status": "blocked",
+            "reason": "missing_stage_implementation",
+            "module": "mosca.warehouse.demo_viewer",
+        }
+        print(json.dumps(payload, indent=2))
+        return 2
+
+    fn = getattr(mod, "run_demo_cli", None)
+    if not callable(fn):
+        payload = {
+            "execution_status": "blocked",
+            "reason": "missing_stage_implementation",
+            "module": "mosca.warehouse.demo_viewer",
+        }
+        print(json.dumps(payload, indent=2))
+        return 2
+
+    res = fn(replay=args.replay, speed=args.speed, export_html=args.export_html)
+    if isinstance(res, int):
+        return res
+    if isinstance(res, dict):
+        print(json.dumps(res, indent=2))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     configure_threads(1)
     parser = build_parser()
@@ -344,6 +508,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_run(args)
     if args.command == "compare":
         return _cmd_compare(args)
+    if args.command == "governor":
+        if args.governor_command == "audit":
+            return _cmd_governor_audit(args)
+        if args.governor_command == "qualify":
+            return _cmd_governor_qualify(args)
+    if args.command == "warehouse":
+        if args.warehouse_command == "run":
+            return _cmd_warehouse_run(args)
+        if args.warehouse_command == "report":
+            return _cmd_warehouse_report(args)
+        if args.warehouse_command == "demo":
+            return _cmd_warehouse_demo(args)
 
     parser.print_help(sys.stderr)
     return 1

@@ -1,0 +1,95 @@
+[world]
+grid_sizes = [16, 32, 48, 64]
+robot_counts = [8, 16, 32, 64]
+tick_duration_s = 1.0
+allow_follow_released_cell = false
+station_service_mode = "occupy_station"
+warmup_ticks = 20
+
+[planner]
+reservation_horizon_H = 12
+replan_period_ticks = 4
+node_expansion_budget = 2000
+aging_weight = 0.05
+p1_stall_ticks_threshold = 4
+p1_cycle_k = 4
+p1_recovery_cooldown_ticks = 4
+
+[intervention]
+cooldown_ticks = 4
+zone_cooldown_ticks = 3
+alert_ttl_ticks = 3
+max_concurrent_priority_bumps_per_zone = 1
+max_replans_per_window = 3
+replan_window_ticks = 12
+defer_hold_ticks = 2
+priority_bump_delta = 10.0
+priority_bump_ttl_ticks = 6
+
+[oracle]
+cycle_k = 4
+oscillation_min_recurrences = 2
+queue_advance_grace_ticks = 4
+alert_deadline_ticks = 6
+recovery_window_ticks = 8
+
+[governor_qualify.smoke]
+cal_count = 16
+holdout_count = 24
+stress_count = 12
+rewire_seeds = 5
+bootstrap_resamples = 2000
+
+[governor_qualify.standard]
+cal_count = 120
+holdout_count = 360
+stress_count = 80
+rewire_seeds = 10
+bootstrap_resamples = 2000
+
+[governor_qualify.extended]
+cal_count = 180
+holdout_count = 480
+stress_count = 120
+rewire_seeds = 10
+bootstrap_resamples = 2000
+
+[profiles.smoke]
+horizon_ticks = 80
+workers = 1
+robots = [4, 6, 8]
+fixtures = 5
+bootstrap_resamples = 200
+
+[profiles.standard]
+horizon_ticks = 240
+workers = 1
+cal_worlds = 18
+holdout_worlds = 36
+high_congestion_min = 12
+robots = [8, 16, 32]
+rewire_seeds = 10
+bootstrap_resamples = 2000
+
+[profiles.extended]
+horizon_ticks = 360
+workers = 1
+min_ram_gb_for_2_workers = 16
+worlds = 60
+robots = [32, 64]
+rewire_seeds = 10
+bootstrap_resamples = 2000
+
+[thresholds]
+h2_throughput_improvement_min = 0.05
+h2_ci_lower_min = 0.0
+non_inferiority_throughput_margin = -0.03
+non_inferiority_p95_ratio_max = 1.05
+secondary_blocked_ticks_reduction_min = 0.20
+h3_blocked_ticks_reduction_min = 0.03
+h3_ci_lower_min = 0.0
+h3_throughput_margin = -0.03
+latency_p95_max_ms = 5.0
+latency_sessions_target = 32
+detection_recall_min = 0.90
+detection_false_intervention_max = 0.05
