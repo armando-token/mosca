@@ -456,3 +456,222 @@ def assess_contrast_verdict(
         )
 
     raise ValueError(f"Unknown verdict mode: {mode!r}")
+
+
+def paired_group_bootstrap_diff(
+    group_ids: Sequence[str],
+    cand_values: Sequence[float],
+    base_values: Sequence[float],
+    n_resamples: int = 2000,
+    seed: int = 0,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Paired cluster/group bootstrap CI for `mean(cand) - mean(base)` resampling group blocks."""
+    if not (len(group_ids) == len(cand_values) == len(base_values)):
+        raise ValueError("group_ids, cand_values, base_values must have equal length")
+    if len(group_ids) == 0:
+        return {
+            "n_items": 0,
+            "n_groups": 0,
+            "total_resamples": int(n_resamples),
+            "valid_resamples": 0,
+            "point_cand": None,
+            "point_base": None,
+            "delta": None,
+            "ci_low": None,
+            "ci_high": None,
+        }
+
+    cand_arr = np.asarray([float(v) for v in cand_values], dtype=np.float64)
+    base_arr = np.asarray([float(v) for v in base_values], dtype=np.float64)
+
+    group_indices: dict[str, list[int]] = defaultdict(list)
+    for idx, g in enumerate(group_ids):
+        group_indices[str(g)].append(idx)
+
+    unique_groups = sorted(group_indices.keys())
+    n_groups = len(unique_groups)
+    g_sum_c = np.asarray([np.sum(cand_arr[group_indices[g]]) for g in unique_groups], dtype=np.float64)
+    g_sum_b = np.asarray([np.sum(base_arr[group_indices[g]]) for g in unique_groups], dtype=np.float64)
+    g_cnt = np.asarray([len(group_indices[g]) for g in unique_groups], dtype=np.float64)
+
+    point_cand = float(np.mean(cand_arr))
+    point_base = float(np.mean(base_arr))
+    delta = float(point_cand - point_base)
+
+    rng = rng_from_seed(seed)
+    idx_mat = rng.integers(0, n_groups, size=(n_resamples, n_groups))
+    denom_cnt = np.sum(g_cnt[idx_mat], axis=1)
+    boot_cand = np.sum(g_sum_c[idx_mat], axis=1) / denom_cnt
+    boot_base = np.sum(g_sum_b[idx_mat], axis=1) / denom_cnt
+    boot_diffs = boot_cand - boot_base
+
+    q_low = 100.0 * (alpha / 2.0)
+    q_high = 100.0 * (1.0 - alpha / 2.0)
+    return {
+        "n_items": len(group_ids),
+        "n_groups": n_groups,
+        "total_resamples": int(n_resamples),
+        "valid_resamples": int(n_resamples),
+        "point_cand": point_cand,
+        "point_base": point_base,
+        "delta": delta,
+        "ci_low": float(np.percentile(boot_diffs, q_low)),
+        "ci_high": float(np.percentile(boot_diffs, q_high)),
+    }
+
+
+def paired_group_bootstrap_ratio(
+    group_ids: Sequence[str],
+    cand_values: Sequence[float],
+    base_values: Sequence[float],
+    n_resamples: int = 2000,
+    seed: int = 0,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Paired group bootstrap CI for relative reduction `1 - mean(cand) / mean(base)`."""
+    if not (len(group_ids) == len(cand_values) == len(base_values)):
+        raise ValueError("group_ids, cand_values, base_values must have equal length")
+    if len(group_ids) == 0:
+        return {
+            "n_items": 0,
+            "n_groups": 0,
+            "total_resamples": int(n_resamples),
+            "valid_resamples": 0,
+            "point_cand": None,
+            "point_base": None,
+            "relative_reduction": None,
+            "ci_low": None,
+            "ci_high": None,
+            "abs_diff": None,
+            "abs_ci_low": None,
+            "abs_ci_high": None,
+            "zero_denominator": False,
+        }
+
+    cand_arr = np.asarray([float(v) for v in cand_values], dtype=np.float64)
+    base_arr = np.asarray([float(v) for v in base_values], dtype=np.float64)
+
+    group_indices: dict[str, list[int]] = defaultdict(list)
+    for idx, g in enumerate(group_ids):
+        group_indices[str(g)].append(idx)
+
+    unique_groups = sorted(group_indices.keys())
+    n_groups = len(unique_groups)
+    g_sum_c = np.asarray([np.sum(cand_arr[group_indices[g]]) for g in unique_groups], dtype=np.float64)
+    g_sum_b = np.asarray([np.sum(base_arr[group_indices[g]]) for g in unique_groups], dtype=np.float64)
+    g_cnt = np.asarray([len(group_indices[g]) for g in unique_groups], dtype=np.float64)
+
+    point_cand = float(np.mean(cand_arr))
+    point_base = float(np.mean(base_arr))
+    abs_diff = float(point_cand - point_base)
+
+    rng = rng_from_seed(seed)
+    idx_mat = rng.integers(0, n_groups, size=(n_resamples, n_groups))
+    denom_cnt = np.sum(g_cnt[idx_mat], axis=1)
+    boot_cand = np.sum(g_sum_c[idx_mat], axis=1) / denom_cnt
+    boot_base = np.sum(g_sum_b[idx_mat], axis=1) / denom_cnt
+    boot_abs = boot_cand - boot_base
+
+    q_low = 100.0 * (alpha / 2.0)
+    q_high = 100.0 * (1.0 - alpha / 2.0)
+    abs_ci_low = float(np.percentile(boot_abs, q_low))
+    abs_ci_high = float(np.percentile(boot_abs, q_high))
+
+    if point_base <= 0.0:
+        return {
+            "n_items": len(group_ids),
+            "n_groups": n_groups,
+            "total_resamples": int(n_resamples),
+            "valid_resamples": 0,
+            "point_cand": point_cand,
+            "point_base": point_base,
+            "relative_reduction": None,
+            "ci_low": None,
+            "ci_high": None,
+            "abs_diff": abs_diff,
+            "abs_ci_low": abs_ci_low,
+            "abs_ci_high": abs_ci_high,
+            "zero_denominator": True,
+        }
+
+    relative_reduction = float(1.0 - (point_cand / point_base))
+    valid_mask = boot_base > 0.0
+    valid_resamples = int(np.sum(valid_mask))
+    if valid_resamples > 0:
+        boot_ratios = 1.0 - (boot_cand[valid_mask] / boot_base[valid_mask])
+        ci_low: float | None = float(np.percentile(boot_ratios, q_low))
+        ci_high: float | None = float(np.percentile(boot_ratios, q_high))
+    else:
+        ci_low = None
+        ci_high = None
+
+    return {
+        "n_items": len(group_ids),
+        "n_groups": n_groups,
+        "total_resamples": int(n_resamples),
+        "valid_resamples": valid_resamples,
+        "point_cand": point_cand,
+        "point_base": point_base,
+        "relative_reduction": relative_reduction,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "abs_diff": abs_diff,
+        "abs_ci_low": abs_ci_low,
+        "abs_ci_high": abs_ci_high,
+        "zero_denominator": False,
+    }
+
+
+def paired_exact_binary_diff(
+    group_ids: Sequence[str],
+    cand_correct: Sequence[bool | int | float],
+    base_correct: Sequence[bool | int | float],
+) -> dict[str, Any]:
+    """Paired exact binomial sign test over group-reduced correctness contrasts."""
+    if not (len(group_ids) == len(cand_correct) == len(base_correct)):
+        raise ValueError("group_ids, cand_correct, base_correct must have equal length")
+    if len(group_ids) == 0:
+        return {
+            "n_items": 0,
+            "n_groups": 0,
+            "cand_better_groups": 0,
+            "base_better_groups": 0,
+            "tied_groups": 0,
+            "delta_group_mean": None,
+            "delta_item_mean": None,
+            "p_value": None,
+        }
+
+    grouped_c: dict[str, list[float]] = defaultdict(list)
+    grouped_b: dict[str, list[float]] = defaultdict(list)
+    for g, c_val, b_val in zip(group_ids, cand_correct, base_correct):
+        key = str(g)
+        grouped_c[key].append(float(c_val))
+        grouped_b[key].append(float(b_val))
+
+    unique_groups = sorted(grouped_c.keys())
+    g_c = np.asarray([np.mean(grouped_c[g]) for g in unique_groups], dtype=np.float64)
+    g_b = np.asarray([np.mean(grouped_b[g]) for g in unique_groups], dtype=np.float64)
+
+    cand_better = int(np.sum(g_c > (g_b + 1e-12)))
+    base_better = int(np.sum(g_b > (g_c + 1e-12)))
+    tied = int(len(unique_groups) - cand_better - base_better)
+    discordant = cand_better + base_better
+    if discordant == 0:
+        p_val = 1.0
+    else:
+        p_val = float(binomtest(min(cand_better, base_better), n=discordant, p=0.5, alternative="two-sided").pvalue)
+
+    cand_all = np.asarray([float(v) for v in cand_correct], dtype=np.float64)
+    base_all = np.asarray([float(v) for v in base_correct], dtype=np.float64)
+    return {
+        "n_items": len(group_ids),
+        "n_groups": len(unique_groups),
+        "cand_better_groups": cand_better,
+        "base_better_groups": base_better,
+        "tied_groups": tied,
+        "delta_group_mean": float(np.mean(g_c - g_b)),
+        "delta_item_mean": float(np.mean(cand_all - base_all)),
+        "p_value": p_val,
+    }

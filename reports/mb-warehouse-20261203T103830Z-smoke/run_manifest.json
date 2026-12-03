@@ -1,0 +1,42 @@
+{
+  "schema_version": "run_manifest_v1",
+  "run_id": "mb-warehouse-20261203T103830Z-smoke",
+  "profile": "smoke",
+  "created_utc": "2026-12-03T10:40:27Z",
+  "git_sha": "3db21847405e1288cb9fd92cc264c76dfd798b9f",
+  "base_commit": "3db21847405e1288cb9fd92cc264c76dfd798b9f",
+  "code_sha": "3db21847405e1288cb9fd92cc264c76dfd798b9f:dirty:6e54bf115c156988",
+  "code_tree_sha256": "6e54bf115c156988aad743f3bff9d5b326107293ac3eb6560b73b62e6660cb42",
+  "config_hash": "cb19ae9e3e9f3453e37be02375483820b60231ca2fef1e0da0c6e7821322339f",
+  "dataset_lock_hash": "7251c476335cd54eef39d2963bdea9dfbb636ef7697332b048fed136bb6683e3",
+  "scenario_hash": "e7589e0dc3614d80432e2fb35a3b850f7c54b1ebcfa132ce77804ceab352b31a",
+  "env": {
+    "macos_version": "27.0.1",
+    "build_version": "26A434",
+    "hw_model": "Macmini9,1",
+    "cpu_logical": 8,
+    "total_ram_bytes": 8589934592
+  },
+  "arch": "arm64",
+  "python_version": "3.11.17",
+  "uv_lock_sha256": "d5db51da2d0e3d644bdbb37689788a77abe5409f84a19eeb33f5d26e31d3aec5",
+  "workers": 1,
+  "blas_threads": 1,
+  "master_seed": 20261203,
+  "hardware": "untested",
+  "hardware_reason": "no_uno_q_device_attached",
+  "stages_present": {
+    "governor_audit": false,
+    "governor_qualify": false,
+    "warehouse": true
+  },
+  "software_verdict": "passes",
+  "hardware_gate": "Estado f\u00edsico pendiente",
+  "extended_trigger": {
+    "triggered": false,
+    "status": "extended_skipped_decisive_standard",
+    "reasons": [
+      "extended_skipped_decisive_standard: h2_est=0.1428571430555555, h2_ci_low=0.1428571430555555, sec_blk_est=0.13492063492063489, sec_blk_ci_low=0.13492063492063489, software_verdict=passes"
+    ]
+  }
+}

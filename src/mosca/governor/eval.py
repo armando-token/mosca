@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import math
 import time
+from bisect import bisect_left
 from collections import Counter
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -59,8 +62,394 @@ from mosca.metrics import (
     paired_group_bootstrap_values,
 )
 from mosca.runner import StageContext
-from mosca.runtime import get_rss_mib, sha256_file, utc_now_iso
+from mosca.runtime import find_repo_root, get_rss_mib, sha256_file, utc_now_iso
 from mosca.seeds import audit_split_cases, derive_seed
+
+
+@dataclass(frozen=True)
+class TemporalAdjudicationResult:
+    case_id: str
+    stalled: bool
+    outcome: str  # "valid_detection" | "premature_pause" | "omission" | "false_pause" | "correct_continue" | "inconclusive"
+    predicted_positive: int  # 1 only for valid_detection or false_pause; 0 for premature_pause, omission, correct_continue, inconclusive
+    valid_detection: bool
+    premature_pause: bool
+    omission: bool
+    censored: bool
+    false_pause: bool
+    inconclusive: bool
+    error_reason: str | None
+    stall_start_seq: int | None
+    horizon_exclusive_seq: int | None
+    pause_seq: int | None
+    first_effective_intervention_seq: int | None
+    effective_seq: int | None
+    proposed_alert_seqs: tuple[int, ...]
+    onset_idx: int | None
+    pause_idx: int | None
+    horizon_end_idx: int
+    wasted_steps: float
+    delay_steps: int | None
+    delay_seq_units: int | None
+    seq_has_gaps: bool
+    work_lost_steps: float
+    goal_achieved: bool | None
+    scores: tuple[float, ...]
+    decisions: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _sanitize_nonneg_float(val: float | None, default: float = 0.0) -> float:
+    if val is None:
+        return float(default)
+    f = float(val)
+    if not math.isfinite(f):
+        return float(default)
+    return float(max(0.0, f))
+
+
+def adjudicate_temporal_episode(
+    *,
+    case_id: str,
+    event_seqs: Sequence[int],
+    stalled: bool,
+    stall_start_seq: int | None,
+    horizon_exclusive_seq: int | None,
+    pause_seq: int | None,
+    first_effective_intervention_seq: int | None = None,
+    proposed_alert_seqs: Sequence[int] | None = None,
+    max_delay_steps: int | None = None,
+    inclusive_cost: bool = True,
+    goal_achieved: bool | None = None,
+    closed_loop_work_lost: float | None = None,
+    scores: Sequence[float] | None = None,
+    decisions: Sequence[str] | None = None,
+) -> TemporalAdjudicationResult:
+    """Shared temporal adjudicator across governor eval, toy tasks, calibration, and warehouse."""
+    seqs = [int(s) for s in event_seqs]
+    prop_tuple = tuple(int(s) for s in (proposed_alert_seqs or ()))
+    scores_tuple = tuple(float(x) for x in (scores or ()))
+    decisions_tuple = tuple(str(x) for x in (decisions or ()))
+    effective_seq: int | None = (
+        int(first_effective_intervention_seq)
+        if first_effective_intervention_seq is not None
+        else (int(pause_seq) if pause_seq is not None else None)
+    )
+    pause_seq_norm = int(pause_seq) if pause_seq is not None else None
+    first_eff_norm = int(first_effective_intervention_seq) if first_effective_intervention_seq is not None else None
+    stall_norm = int(stall_start_seq) if stall_start_seq is not None else None
+    horizon_norm = int(horizon_exclusive_seq) if horizon_exclusive_seq is not None else None
+
+    def _inconclusive(
+        reason: str,
+        *,
+        onset_idx: int | None = None,
+        pause_idx: int | None = None,
+        horizon_end_idx: int = 0,
+        seq_has_gaps: bool = False,
+    ) -> TemporalAdjudicationResult:
+        return TemporalAdjudicationResult(
+            case_id=case_id,
+            stalled=bool(stalled),
+            outcome="inconclusive",
+            predicted_positive=0,
+            valid_detection=False,
+            premature_pause=False,
+            omission=False,
+            censored=False,
+            false_pause=False,
+            inconclusive=True,
+            error_reason=reason,
+            stall_start_seq=stall_norm,
+            horizon_exclusive_seq=horizon_norm,
+            pause_seq=pause_seq_norm,
+            first_effective_intervention_seq=first_eff_norm,
+            effective_seq=effective_seq,
+            proposed_alert_seqs=prop_tuple,
+            onset_idx=onset_idx,
+            pause_idx=pause_idx,
+            horizon_end_idx=horizon_end_idx,
+            wasted_steps=0.0,
+            delay_steps=None,
+            delay_seq_units=None,
+            seq_has_gaps=seq_has_gaps,
+            work_lost_steps=0.0,
+            goal_achieved=goal_achieved,
+            scores=scores_tuple,
+            decisions=decisions_tuple,
+        )
+
+    # 1. Timeline Validation (Case 6 -> inconclusive)
+    if not seqs:
+        return _inconclusive("empty_event_seqs", horizon_end_idx=0, seq_has_gaps=False)
+
+    if any(seqs[i] >= seqs[i + 1] for i in range(len(seqs) - 1)):
+        return _inconclusive("non_monotonic_event_seqs", horizon_end_idx=0, seq_has_gaps=False)
+
+    seq_to_idx = {s: idx for idx, s in enumerate(seqs)}
+    seq_has_gaps = any(seqs[i + 1] - seqs[i] != 1 for i in range(len(seqs) - 1))
+
+    if horizon_norm is None:
+        horizon_end_idx = len(seqs)
+    elif horizon_norm <= seqs[0]:
+        return _inconclusive("invalid_horizon", horizon_end_idx=0, seq_has_gaps=seq_has_gaps)
+    else:
+        horizon_end_idx = bisect_left(seqs, horizon_norm)
+
+    if effective_seq is not None and effective_seq not in seq_to_idx:
+        return _inconclusive(
+            "pause_seq_out_of_range",
+            horizon_end_idx=horizon_end_idx,
+            seq_has_gaps=seq_has_gaps,
+        )
+
+    pause_idx = seq_to_idx[effective_seq] if effective_seq is not None else None
+    cl_work_lost = _sanitize_nonneg_float(closed_loop_work_lost, 0.0) if closed_loop_work_lost is not None else 0.0
+
+    if stalled:
+        # Closed-loop early-stop premature pause check BEFORE requiring stall_start_seq in seq_to_idx
+        if effective_seq is not None and stall_norm is not None and effective_seq < stall_norm:
+            if horizon_norm is not None and stall_norm >= horizon_norm:
+                return _inconclusive(
+                    "invalid_or_missing_stall_start",
+                    pause_idx=pause_idx,
+                    horizon_end_idx=horizon_end_idx,
+                    seq_has_gaps=seq_has_gaps,
+                )
+            onset_idx = seq_to_idx.get(stall_norm)
+            if onset_idx is not None:
+                wasted = float(max(0, horizon_end_idx - onset_idx))
+            elif horizon_norm is not None and horizon_norm > stall_norm:
+                wasted = float(max(0, horizon_norm - stall_norm))
+            else:
+                wasted = float(max(0, horizon_end_idx - seq_to_idx[effective_seq]))
+            return TemporalAdjudicationResult(
+                case_id=case_id,
+                stalled=True,
+                outcome="premature_pause",
+                predicted_positive=0,
+                valid_detection=False,
+                premature_pause=True,
+                omission=True,
+                censored=True,
+                false_pause=False,
+                inconclusive=False,
+                error_reason=None,
+                stall_start_seq=stall_norm,
+                horizon_exclusive_seq=horizon_norm,
+                pause_seq=pause_seq_norm,
+                first_effective_intervention_seq=first_eff_norm,
+                effective_seq=effective_seq,
+                proposed_alert_seqs=prop_tuple,
+                onset_idx=onset_idx,
+                pause_idx=pause_idx,
+                horizon_end_idx=horizon_end_idx,
+                wasted_steps=wasted,
+                delay_steps=None,
+                delay_seq_units=None,
+                seq_has_gaps=seq_has_gaps,
+                work_lost_steps=cl_work_lost,
+                goal_achieved=goal_achieved,
+                scores=scores_tuple,
+                decisions=decisions_tuple,
+            )
+
+        if stall_norm is None or stall_norm not in seq_to_idx:
+            return _inconclusive(
+                "invalid_or_missing_stall_start",
+                pause_idx=pause_idx,
+                horizon_end_idx=horizon_end_idx,
+                seq_has_gaps=seq_has_gaps,
+            )
+        onset_idx = seq_to_idx[stall_norm]
+        if not (0 <= onset_idx < horizon_end_idx):
+            return _inconclusive(
+                "invalid_or_missing_stall_start",
+                onset_idx=onset_idx,
+                pause_idx=pause_idx,
+                horizon_end_idx=horizon_end_idx,
+                seq_has_gaps=seq_has_gaps,
+            )
+
+        # Case 5: No pause or pause >= horizon_exclusive_seq -> omission
+        if effective_seq is None or (horizon_norm is not None and effective_seq >= horizon_norm):
+            wasted = float(max(0, horizon_end_idx - onset_idx))
+            return TemporalAdjudicationResult(
+                case_id=case_id,
+                stalled=True,
+                outcome="omission",
+                predicted_positive=0,
+                valid_detection=False,
+                premature_pause=False,
+                omission=True,
+                censored=True,
+                false_pause=False,
+                inconclusive=False,
+                error_reason=None,
+                stall_start_seq=stall_norm,
+                horizon_exclusive_seq=horizon_norm,
+                pause_seq=pause_seq_norm,
+                first_effective_intervention_seq=first_eff_norm,
+                effective_seq=effective_seq,
+                proposed_alert_seqs=prop_tuple,
+                onset_idx=onset_idx,
+                pause_idx=pause_idx,
+                horizon_end_idx=horizon_end_idx,
+                wasted_steps=wasted,
+                delay_steps=None,
+                delay_seq_units=None,
+                seq_has_gaps=seq_has_gaps,
+                work_lost_steps=cl_work_lost,
+                goal_achieved=goal_achieved,
+                scores=scores_tuple,
+                decisions=decisions_tuple,
+            )
+
+        assert pause_idx is not None
+        delay_steps_val = int(pause_idx - onset_idx)
+        delay_seq_val = int(effective_seq - stall_norm)
+
+        # Case 3 deadline check
+        if max_delay_steps is not None and delay_steps_val > max_delay_steps:
+            wasted = float(max(0, horizon_end_idx - onset_idx))
+            return TemporalAdjudicationResult(
+                case_id=case_id,
+                stalled=True,
+                outcome="omission",
+                predicted_positive=0,
+                valid_detection=False,
+                premature_pause=False,
+                omission=True,
+                censored=True,
+                false_pause=False,
+                inconclusive=False,
+                error_reason=None,
+                stall_start_seq=stall_norm,
+                horizon_exclusive_seq=horizon_norm,
+                pause_seq=pause_seq_norm,
+                first_effective_intervention_seq=first_eff_norm,
+                effective_seq=effective_seq,
+                proposed_alert_seqs=prop_tuple,
+                onset_idx=onset_idx,
+                pause_idx=pause_idx,
+                horizon_end_idx=horizon_end_idx,
+                wasted_steps=wasted,
+                delay_steps=None,
+                delay_seq_units=None,
+                seq_has_gaps=seq_has_gaps,
+                work_lost_steps=cl_work_lost,
+                goal_achieved=goal_achieved,
+                scores=scores_tuple,
+                decisions=decisions_tuple,
+            )
+
+        # Cases 2 & 3: Valid detection at onset (delay=0) or after onset (delay>=1)
+        raw_cost = (delay_steps_val + 1) if inclusive_cost else delay_steps_val
+        wasted = float(max(0, min(horizon_end_idx - onset_idx, raw_cost)))
+        return TemporalAdjudicationResult(
+            case_id=case_id,
+            stalled=True,
+            outcome="valid_detection",
+            predicted_positive=1,
+            valid_detection=True,
+            premature_pause=False,
+            omission=False,
+            censored=False,
+            false_pause=False,
+            inconclusive=False,
+            error_reason=None,
+            stall_start_seq=stall_norm,
+            horizon_exclusive_seq=horizon_norm,
+            pause_seq=pause_seq_norm,
+            first_effective_intervention_seq=first_eff_norm,
+            effective_seq=effective_seq,
+            proposed_alert_seqs=prop_tuple,
+            onset_idx=onset_idx,
+            pause_idx=pause_idx,
+            horizon_end_idx=horizon_end_idx,
+            wasted_steps=wasted,
+            delay_steps=delay_steps_val,
+            delay_seq_units=delay_seq_val,
+            seq_has_gaps=seq_has_gaps,
+            work_lost_steps=cl_work_lost,
+            goal_achieved=goal_achieved,
+            scores=scores_tuple,
+            decisions=decisions_tuple,
+        )
+
+    # Productive episode (stalled=False)
+    onset_idx = seq_to_idx[stall_norm] if (stall_norm is not None and stall_norm in seq_to_idx) else None
+    if effective_seq is None or (horizon_norm is not None and effective_seq >= horizon_norm):
+        return TemporalAdjudicationResult(
+            case_id=case_id,
+            stalled=False,
+            outcome="correct_continue",
+            predicted_positive=0,
+            valid_detection=False,
+            premature_pause=False,
+            omission=False,
+            censored=False,
+            false_pause=False,
+            inconclusive=False,
+            error_reason=None,
+            stall_start_seq=stall_norm,
+            horizon_exclusive_seq=horizon_norm,
+            pause_seq=pause_seq_norm,
+            first_effective_intervention_seq=first_eff_norm,
+            effective_seq=effective_seq,
+            proposed_alert_seqs=prop_tuple,
+            onset_idx=onset_idx,
+            pause_idx=pause_idx,
+            horizon_end_idx=horizon_end_idx,
+            wasted_steps=0.0,
+            delay_steps=None,
+            delay_seq_units=None,
+            seq_has_gaps=seq_has_gaps,
+            work_lost_steps=0.0,
+            goal_achieved=goal_achieved,
+            scores=scores_tuple,
+            decisions=decisions_tuple,
+        )
+
+    assert pause_idx is not None
+    replay_work_lost = float(max(0, horizon_end_idx - pause_idx))
+    work_lost = (
+        _sanitize_nonneg_float(closed_loop_work_lost, replay_work_lost)
+        if closed_loop_work_lost is not None
+        else replay_work_lost
+    )
+    return TemporalAdjudicationResult(
+        case_id=case_id,
+        stalled=False,
+        outcome="false_pause",
+        predicted_positive=1,
+        valid_detection=False,
+        premature_pause=False,
+        omission=False,
+        censored=False,
+        false_pause=True,
+        inconclusive=False,
+        error_reason=None,
+        stall_start_seq=stall_norm,
+        horizon_exclusive_seq=horizon_norm,
+        pause_seq=pause_seq_norm,
+        first_effective_intervention_seq=first_eff_norm,
+        effective_seq=effective_seq,
+        proposed_alert_seqs=prop_tuple,
+        onset_idx=onset_idx,
+        pause_idx=pause_idx,
+        horizon_end_idx=horizon_end_idx,
+        wasted_steps=work_lost,
+        delay_steps=None,
+        delay_seq_units=None,
+        seq_has_gaps=seq_has_gaps,
+        work_lost_steps=work_lost,
+        goal_achieved=goal_achieved,
+        scores=scores_tuple,
+        decisions=decisions_tuple,
+    )
 
 
 _SUBGRAPH_PROVENANCE_POLICIES: frozenset[str] = frozenset(
@@ -103,9 +492,9 @@ def _toy_results_metrics(results: list[Any]) -> dict[str, Any]:
         "loop_n": loop_n,
         "false_pauses": false_pauses,
         "productive_retry_acceptance": (1.0 - cls_m["fpr"]) if cls_m["fpr"] is not None else None,
-        "wasted_steps_completed_mean": round(float(np.mean(wasted_comp)), 4) if wasted_comp else None,
-        "wasted_steps_censored_mean": round(float(np.mean(wasted_cens)), 4) if wasted_cens else None,
-        "wasted_steps_mean_all": round(wasted_mean, 4) if wasted_mean is not None else None,
+        "wasted_steps_completed_mean": float(np.mean(wasted_comp)) if wasted_comp else None,
+        "wasted_steps_censored_mean": float(np.mean(wasted_cens)) if wasted_cens else None,
+        "wasted_steps_mean_all": wasted_mean,
     }
 
 
@@ -164,51 +553,110 @@ def _load_or_extract_mb_bundle(ctx: StageContext, cache_namespace: str) -> tuple
 
 
 def _episode_metrics(episodes: list[GovernorEpisode], outputs: list[dict[str, Any]]) -> dict[str, Any]:
-    y_true = [1 if ep.label.stalled else 0 for ep in episodes]
-    y_pred = [int(o["predicted_pause"]) for o in outputs]
-    y_score = [float(o["max_score"]) for o in outputs]
-    cls_m = binary_classification_metrics(y_true, y_pred, y_score)
+    if len(episodes) != len(outputs):
+        raise ValueError(f"Episode/output length mismatch: {len(episodes)} != {len(outputs)}")
 
+    y_true = [1 if ep.label.stalled else 0 for ep in episodes]
+    y_score = [float(o["max_score"]) for o in outputs]
+
+    adjudications: list[TemporalAdjudicationResult] = []
+    per_episode_rows: list[dict[str, Any]] = []
+    y_pred: list[int] = []
     wasted_all: list[float] = []
     wasted_completed: list[float] = []
     wasted_censored: list[float] = []
-    family_stats: dict[str, dict[str, Any]] = {}
-
+    delay_vals: list[float] = []
     by_fam_idx: dict[str, list[int]] = {}
+
     for idx, (ep, out) in enumerate(zip(episodes, outputs)):
         by_fam_idx.setdefault(ep.case.family, []).append(idx)
-        ps = out["pause_step"]
-        if ep.label.stalled:
-            onset = ep.onset_step or 0
-            w = float((ps - onset + 1) if ps is not None else max(0, len(ep.events) - onset))
-        else:
-            # Productive episode: false pause wastes remaining productive horizon
-            w = float(max(0, len(ep.events) - ps)) if ps is not None else 0.0
+        event_seqs = [int(ev.seq) for ev in ep.events]
+        horizon_exc = (event_seqs[-1] + 1) if event_seqs else None
+        adj = adjudicate_temporal_episode(
+            case_id=ep.case.case_id,
+            event_seqs=event_seqs,
+            stalled=bool(ep.label.stalled),
+            stall_start_seq=ep.onset_step,
+            horizon_exclusive_seq=horizon_exc,
+            pause_seq=out.get("pause_step"),
+            scores=out.get("scores"),
+            decisions=out.get("decisions"),
+        )
+        assert math.isfinite(adj.wasted_steps) and adj.wasted_steps >= 0.0
+        assert math.isfinite(adj.work_lost_steps) and adj.work_lost_steps >= 0.0
+        adjudications.append(adj)
+        y_pred.append(int(adj.predicted_positive))
+        w = float(adj.wasted_steps)
         wasted_all.append(w)
+        if adj.delay_steps is not None:
+            delay_vals.append(float(adj.delay_steps))
         if ep.episode_outcome == "completed":
             wasted_completed.append(w)
         else:
             wasted_censored.append(w)
+        per_episode_rows.append(
+            {
+                "case_id": ep.case.case_id,
+                "family": ep.case.family,
+                "template_id": ep.case.template_id,
+                "stalled": bool(ep.label.stalled),
+                "outcome": adj.outcome,
+                "predicted_positive": int(adj.predicted_positive),
+                "stall_start_seq": adj.stall_start_seq,
+                "pause_seq": adj.pause_seq,
+                "effective_seq": adj.effective_seq,
+                "horizon_exclusive_seq": adj.horizon_exclusive_seq,
+                "wasted_steps": w,
+                "work_lost_steps": float(adj.work_lost_steps),
+                "delay_steps": adj.delay_steps,
+                "delay_seq_units": adj.delay_seq_units,
+                "premature_pause": adj.premature_pause,
+                "omission": adj.omission,
+                "censored": adj.censored,
+                "false_pause": adj.false_pause,
+                "inconclusive": adj.inconclusive,
+            }
+        )
 
+    cls_m = binary_classification_metrics(y_true, y_pred, y_score)
+    family_stats: dict[str, dict[str, Any]] = {}
     for fam, idxs in sorted(by_fam_idx.items()):
         yt_f = [y_true[i] for i in idxs]
         yp_f = [y_pred[i] for i in idxs]
         ys_f = [y_score[i] for i in idxs]
         fm = binary_classification_metrics(yt_f, yp_f, ys_f)
-        fm["wasted_steps_mean"] = round(float(np.mean([wasted_all[i] for i in idxs])), 4) if idxs else None
+        fm["wasted_steps_mean"] = float(np.mean([wasted_all[i] for i in idxs])) if idxs else None
+        fm["premature_pauses"] = sum(1 for i in idxs if adjudications[i].premature_pause)
+        fm["omissions"] = sum(1 for i in idxs if adjudications[i].omission)
         family_stats[fam] = fm
 
     fpr = cls_m["fpr"]
+    premature_cnt = sum(1 for a in adjudications if a.premature_pause)
+    omission_cnt = sum(1 for a in adjudications if a.omission)
+    censored_pos_cnt = sum(1 for a in adjudications if a.censored)
+    inconclusive_cnt = sum(1 for a in adjudications if a.inconclusive)
+    w_arr = np.asarray(wasted_all, dtype=np.float64)
+    d_arr = np.asarray(delay_vals, dtype=np.float64)
     return {
         **cls_m,
         "productive_retry_acceptance": (1.0 - fpr) if fpr is not None else None,
-        "wasted_steps_mean_all": round(float(np.mean(wasted_all)), 4) if wasted_all else None,
+        "wasted_steps_mean_all": float(np.mean(w_arr)) if w_arr.size > 0 else None,
+        "wasted_steps_p95_all": float(np.percentile(w_arr, 95)) if w_arr.size > 0 else None,
         "wasted_steps_completed_n": len(wasted_completed),
-        "wasted_steps_completed_mean": round(float(np.mean(wasted_completed)), 4) if wasted_completed else None,
+        "wasted_steps_completed_mean": float(np.mean(wasted_completed)) if wasted_completed else None,
         "wasted_steps_censored_n": len(wasted_censored),
-        "wasted_steps_censored_mean": round(float(np.mean(wasted_censored)), 4) if wasted_censored else None,
+        "wasted_steps_censored_mean": float(np.mean(wasted_censored)) if wasted_censored else None,
+        "delay_steps_mean": float(np.mean(d_arr)) if d_arr.size > 0 else None,
+        "delay_steps_p50": float(np.percentile(d_arr, 50)) if d_arr.size > 0 else None,
+        "delay_steps_p95": float(np.percentile(d_arr, 95)) if d_arr.size > 0 else None,
+        "premature_pauses": premature_cnt,
+        "omissions": omission_cnt,
+        "censored_positives": censored_pos_cnt,
+        "inconclusive_cases": inconclusive_cnt,
         "per_episode_wasted": wasted_all,
+        "per_episode_predicted_positive": y_pred,
         "per_episode_correct": [1.0 if int(t) == int(p) else 0.0 for t, p in zip(y_true, y_pred)],
+        "per_episode_rows": per_episode_rows,
         "family_breakdown": family_stats,
     }
 
@@ -719,8 +1167,8 @@ def run_stage(ctx: StageContext) -> StageStatus:
 
     cand_hold = results_by_split["holdout"][active_q_policy_name]
     base_hold = results_by_split["holdout"][best_baseline_name]
-    cand_preds_hold = [int(o["predicted_pause"]) for o in outputs_by_split["holdout"][active_q_policy_name]]
-    base_preds_hold = [int(o["predicted_pause"]) for o in outputs_by_split["holdout"][best_baseline_name]]
+    cand_preds_hold = list(cand_hold["per_episode_predicted_positive"])
+    base_preds_hold = list(base_hold["per_episode_predicted_positive"])
 
     mcnemar_vs_best = exact_mcnemar_from_preds(hold_y, cand_preds_hold, base_preds_hold)
     wasted_boot_vs_best = paired_group_bootstrap_values(
@@ -1052,9 +1500,21 @@ def run_stage(ctx: StageContext) -> StageStatus:
                     ),
                     "auprc": round(met["auprc"], 6) if met["auprc"] is not None else None,
                     "auroc": round(met["auroc"], 6) if met["auroc"] is not None else None,
-                    "wasted_steps_completed": met["wasted_steps_completed_mean"],
-                    "wasted_steps_censored": met["wasted_steps_censored_mean"],
-                    "wasted_steps_all": met["wasted_steps_mean_all"],
+                    "wasted_steps_completed": (
+                        round(float(met["wasted_steps_completed_mean"]), 4)
+                        if met["wasted_steps_completed_mean"] is not None
+                        else None
+                    ),
+                    "wasted_steps_censored": (
+                        round(float(met["wasted_steps_censored_mean"]), 4)
+                        if met["wasted_steps_censored_mean"] is not None
+                        else None
+                    ),
+                    "wasted_steps_all": (
+                        round(float(met["wasted_steps_mean_all"]), 4)
+                        if met["wasted_steps_mean_all"] is not None
+                        else None
+                    ),
                 }
             )
     for toy_split, toy_pname, toy_m in (
@@ -1082,9 +1542,21 @@ def run_stage(ctx: StageContext) -> StageStatus:
                 ),
                 "auprc": None,
                 "auroc": None,
-                "wasted_steps_completed": toy_m["wasted_steps_completed_mean"],
-                "wasted_steps_censored": toy_m["wasted_steps_censored_mean"],
-                "wasted_steps_all": toy_m["wasted_steps_mean_all"],
+                "wasted_steps_completed": (
+                    round(float(toy_m["wasted_steps_completed_mean"]), 4)
+                    if toy_m["wasted_steps_completed_mean"] is not None
+                    else None
+                ),
+                "wasted_steps_censored": (
+                    round(float(toy_m["wasted_steps_censored_mean"]), 4)
+                    if toy_m["wasted_steps_censored_mean"] is not None
+                    else None
+                ),
+                "wasted_steps_all": (
+                    round(float(toy_m["wasted_steps_mean_all"]), 4)
+                    if toy_m["wasted_steps_mean_all"] is not None
+                    else None
+                ),
             }
         )
     write_csv_atomic(stage_dir / "metrics.csv", csv_fields, csv_rows)
@@ -1095,8 +1567,7 @@ def run_stage(ctx: StageContext) -> StageStatus:
     success_id: str | None = None
     fp_id: str | None = None
     fn_id: str | None = None
-    for ep, out in zip(hold_eps, outputs_by_split["holdout"][active_q_policy_name]):
-        pred = int(out["predicted_pause"])
+    for ep, pred in zip(hold_eps, cand_hold["per_episode_predicted_positive"]):
         truth = 1 if ep.label.stalled else 0
         if truth == 1 and pred == 1 and success_id is None:
             success_id = ep.case.case_id
@@ -1191,8 +1662,8 @@ def run_stage(ctx: StageContext) -> StageStatus:
         "## 3. Main Outcome (`M01`-`M06`)",
         f"- **M01 (Graph & Encoder Audit):** `{m01_verdict}` (`encoder_audit.passed={encoder_audit['passed']}`, collision_rate=`{encoder_audit['collision_rate_200']}`).",
         f"- **M02 (Holdout Loop Detection & False Pauses):** `{m02_verdict}` — `{active_q_policy_name}` recall=`{cand_hold['recall']:.4f}`, FPR=`{cand_hold['fpr']:.4f}`, productive_retry_accept=`{cand_hold['productive_retry_acceptance']:.4f}`, BA=`{cand_hold['balanced_accuracy']:.4f}`.",
-        f"  - Wasted steps (`completed`, n={cand_hold['wasted_steps_completed_n']}): `{cand_hold['wasted_steps_completed_mean']}`; (`censored`, n={cand_hold['wasted_steps_censored_n']}): `{cand_hold['wasted_steps_censored_mean']}`.",
-        f"- **M03 (Operational Advantage vs Best Calibrated Baseline `{best_baseline_name}`):** `{m03_verdict}` — candidate wasted_mean=`{cand_wasted}`, baseline wasted_mean=`{base_wasted}`, reduction=`{round(wasted_red, 4) if wasted_red is not None else 'NA'}`, FPR diff=`{round(fpr_deg, 4) if fpr_deg is not None else 'NA'}`, exact McNemar p=`{mcnemar_vs_best['p_value']}`.",
+        f"  - Wasted steps (`completed`, n={cand_hold['wasted_steps_completed_n']}): `{round(cand_hold['wasted_steps_completed_mean'], 4) if cand_hold['wasted_steps_completed_mean'] is not None else 'NA'}`; (`censored`, n={cand_hold['wasted_steps_censored_n']}): `{round(cand_hold['wasted_steps_censored_mean'], 4) if cand_hold['wasted_steps_censored_mean'] is not None else 'NA'}`.",
+        f"- **M03 (Operational Advantage vs Best Calibrated Baseline `{best_baseline_name}`):** `{m03_verdict}` — candidate wasted_mean=`{round(cand_wasted, 4) if cand_wasted is not None else 'NA'}`, baseline wasted_mean=`{round(base_wasted, 4) if base_wasted is not None else 'NA'}`, reduction=`{round(wasted_red, 4) if wasted_red is not None else 'NA'}`, FPR diff=`{round(fpr_deg, 4) if fpr_deg is not None else 'NA'}`, exact McNemar p=`{mcnemar_vs_best['p_value']}`.",
         f"- **M04 (Causal Controls):** `{m04_verdict}` — rewired median BA=`{rewired_median_ba}` (delta=`{rewired_boot['delta']}`, 95% CI `[{rewired_boot['ci_low']}, {rewired_boot['ci_high']}]`); ablations: `abl_no_apl` BA=`{results_by_split['holdout']['abl_no_apl']['balanced_accuracy']:.4f}` (FPR=`{results_by_split['holdout']['abl_no_apl']['fpr']:.4f}`), `abl_no_habituation` BA=`{results_by_split['holdout']['abl_no_habituation']['balanced_accuracy']:.4f}`, `abl_no_progress` BA=`{results_by_split['holdout']['abl_no_progress']['balanced_accuracy']:.4f}` (FPR=`{results_by_split['holdout']['abl_no_progress']['fpr']:.4f}`).",
         f"- **M05 (Toy Tasks & Watchdog):** `{m05_verdict}` — open-loop productive=`{toy_prod_ok_open}/{toy_prod_n_open}`, open-loop traps paused=`{toy_loop_paused_open}/{toy_loop_n_open}` (wasted: `{active_q_policy_name}={toy_wasted_open_cand:.2f}` vs `{best_baseline_name}={toy_wasted_open_base:.2f}`); closed-loop productive completed=`{toy_prod_ok_closed}/{toy_prod_n}`, loop traps paused=`{toy_loop_paused_closed}/{toy_loop_n}` (wasted: `{active_q_policy_name}={toy_wasted_cand:.2f}` vs `{best_baseline_name}={toy_wasted_base:.2f}` vs `no_governor={toy_wasted_none:.2f}`); replays=`{replays_ok}/{len(replay_cases)}`.",
         f"- **M06 (Fixed-Point Parity & Latency):** `{m06_verdict}` — quantized ref parity=`{q_ref_ep_parity:.4f}`, float-vs-fixed parity=`{float_fixed_ep_parity:.4f}`, max `in_process` p95=`{max_in_p95:.3f} ms`, max `local_ipc` p95=`{max_ipc_p95:.3f} ms`, peak RSS=`{benchmarks_payload['peak_rss_mib']:.2f} MiB`.",
@@ -1215,9 +1686,11 @@ def run_stage(ctx: StageContext) -> StageStatus:
         "abl_no_progress",
     ):
         m = results_by_split["holdout"][pname]
+        w_comp_s = round(m["wasted_steps_completed_mean"], 4) if m["wasted_steps_completed_mean"] is not None else "NA"
+        w_cens_s = round(m["wasted_steps_censored_mean"], 4) if m["wasted_steps_censored_mean"] is not None else "NA"
         summary_lines.append(
             f"| `{pname}` | {m['recall']:.4f} | {m['fpr']:.4f} | {m['balanced_accuracy']:.4f} | "
-            f"{m['wasted_steps_completed_mean']} | {m['wasted_steps_censored_mean']} |"
+            f"{w_comp_s} | {w_cens_s} |"
         )
 
     summary_lines.extend(
@@ -1307,4 +1780,649 @@ def run_stage(ctx: StageContext) -> StageStatus:
     )
 
 
-__all__ = ["run_stage"]
+def _legacy_episode_metrics(
+    episodes: list[GovernorEpisode],
+    outputs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Reproduce exact legacy v1 metrics for parity verification and before/after comparison."""
+    y_true = [1 if ep.label.stalled else 0 for ep in episodes]
+    y_pred = [int(o["predicted_pause"]) for o in outputs]
+    y_score = [float(o["max_score"]) for o in outputs]
+    cls_m = binary_classification_metrics(y_true, y_pred, y_score)
+
+    wasted_all: list[float] = []
+    wasted_completed: list[float] = []
+    wasted_censored: list[float] = []
+    for ep, out in zip(episodes, outputs):
+        ps = out["pause_step"]
+        if ep.label.stalled:
+            onset = ep.onset_step or 0
+            w = float((ps - onset + 1) if ps is not None else max(0, len(ep.events) - onset))
+        else:
+            w = float(max(0, len(ep.events) - ps)) if ps is not None else 0.0
+        wasted_all.append(w)
+        if ep.episode_outcome == "completed":
+            wasted_completed.append(w)
+        else:
+            wasted_censored.append(w)
+
+    return {
+        **cls_m,
+        "wasted_steps_mean_all_raw": float(np.mean(wasted_all)) if wasted_all else None,
+        "wasted_steps_completed_mean_raw": float(np.mean(wasted_completed)) if wasted_completed else None,
+        "wasted_steps_censored_mean_raw": float(np.mean(wasted_censored)) if wasted_censored else None,
+    }
+
+
+def _parse_csv_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.upper() in {"NA", "NAN", "NONE", "NULL"}:
+        return None
+    try:
+        f = float(s)
+        return f if math.isfinite(f) else None
+    except ValueError:
+        return None
+
+
+def _load_bundle_for_audit(repo_root: Path, cache_namespace: str, master_seed: int) -> GraphBundle:
+    cache_dir = repo_root / "data" / "derived" / "subgraphs" / cache_namespace
+    if (cache_dir / "manifest.json").is_file() and (cache_dir / "provenance.json").is_file():
+        try:
+            return GraphBundle.load(cache_dir)
+        except Exception:
+            pass
+    n_path = repo_root / "data" / "derived" / "neurons.parquet"
+    e_path = repo_root / "data" / "derived" / "edges.parquet"
+    if n_path.is_file() and e_path.is_file():
+        return extract_mb_subgraph(
+            cache_namespace=cache_namespace,
+            repo_root=repo_root,
+            neurons_path=n_path,
+            edges_path=e_path,
+            out_dir=cache_dir,
+            allow_fixture_fallback=True,
+            seed=master_seed,
+        )
+    return build_mb_fixture_graph(seed=master_seed, cache_namespace=cache_namespace)
+
+
+def run_legacy_audit(
+    legacy_run_dir: Path,
+    out_path: Path,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Audit a legacy `03_governor` (or run root) artifact directory into `legacy_audit.json`."""
+    from mosca.artifacts import read_predictions_parquet
+    from mosca.compare.scorecard import read_scorecard_with_legacy_compat
+
+    legacy_dir = Path(legacy_run_dir)
+    if (legacy_dir / "frozen.json").is_file():
+        gov_dir = legacy_dir
+        parent_run_dir = legacy_dir.parent
+    elif (legacy_dir / "03_governor" / "frozen.json").is_file():
+        gov_dir = legacy_dir / "03_governor"
+        parent_run_dir = legacy_dir
+    else:
+        raise FileNotFoundError(f"Could not find 03_governor/frozen.json under {legacy_run_dir}")
+
+    resolved_root = Path(repo_root) if repo_root is not None else find_repo_root(gov_dir)
+
+    frozen = read_json(gov_dir / "frozen.json")
+    policy_config = read_json(gov_dir / "policy_config.json")
+    stage = read_json(gov_dir / "stage.json")
+    graph_manifest = read_json(gov_dir / "graph_manifest.json")
+
+    with open(gov_dir / "metrics.csv", "r", encoding="utf-8", newline="") as fh:
+        metrics_rows = list(csv.DictReader(fh))
+    published_by_key: dict[tuple[str, str], dict[str, str]] = {
+        (str(r["split"]), str(r["policy"])): r for r in metrics_rows
+    }
+
+    manifest_rows: list[dict[str, Any]] = []
+    tm_path = gov_dir / "task_manifest.jsonl"
+    if tm_path.is_file():
+        from mosca.artifacts import read_jsonl
+
+        manifest_rows = read_jsonl(tm_path)
+
+    split_counts = Counter(str(r.get("split")) for r in manifest_rows)
+    profile = str((stage.get("inputs") or {}).get("profile", "standard"))
+    profile_defaults = {
+        "smoke": (16, 24, 12),
+        "standard": (120, 360, 80),
+        "extended": (180, 480, 120),
+    }.get(profile, (120, 360, 80))
+
+    cal_count = int(split_counts.get("calibration") or profile_defaults[0])
+    hold_count = int(split_counts.get("holdout") or profile_defaults[1])
+    stress_count = int(split_counts.get("stress") or profile_defaults[2])
+    master_seed = int(frozen["master_seed"])
+
+    datasets = generate_governor_dataset(
+        master_seed=master_seed,
+        profile=profile,
+        cal_count=cal_count,
+        holdout_count=hold_count,
+        stress_count=stress_count,
+    )
+    cal_eps = datasets["calibration"]
+    hold_eps = datasets["holdout"]
+    stress_eps = datasets["stress"]
+
+    all_eps_by_id = {
+        ep.case.case_id: ep for sp in ("calibration", "holdout", "stress") for ep in datasets[sp]
+    }
+    manifest_match_count = sum(
+        1
+        for r in manifest_rows
+        if r.get("case_id") in all_eps_by_id
+        and all_eps_by_id[str(r["case_id"])].case.asset_hash == r.get("asset_hash")
+    )
+
+    cache_namespace = str(graph_manifest.get("cache_namespace", "mb_governor_v1"))
+    bundle = _load_bundle_for_audit(resolved_root, cache_namespace, master_seed)
+    provenance_tag = str(bundle.provenance.get("provenance", "synthetic_surrogate"))
+    csr, _ = build_governor_csr(bundle)
+
+    adapter_spec = frozen.get("input_adapter_spec") or {}
+    encoder = ActionEventEncoder(
+        feature_dim=int(adapter_spec.get("feature_dim", 64)),
+        delta_bins=tuple(float(x) for x in adapter_spec.get("delta_bins", [-1.0, 0.0, 0.05, 0.25, 0.5])),
+        seed=int(adapter_spec.get("seed", master_seed)),
+    )
+
+    hp = dict(policy_config.get("mb_hyperparams") or {})
+    cal_thresholds: dict[str, float] = {
+        str(k): float(v) for k, v in (policy_config.get("calibrated_thresholds") or {}).items()
+    }
+    active_q_name = str(policy_config.get("primary_candidate", "mb_q10"))
+    best_baseline_name = str(
+        policy_config.get("best_baseline_selected_on_cal")
+        or (frozen.get("selected_candidate") or {}).get("best_baseline")
+        or "cosine_window_8"
+    )
+    frozen_q_thresh = float(
+        cal_thresholds.get(active_q_name)
+        or (frozen.get("selected_candidate") or {}).get("threshold")
+        or 0.55
+    )
+    frozen_mb_cfg = MBPolicyConfig(pause_threshold=frozen_q_thresh, **hp)
+
+    # Build frozen v1 policies for deterministic replay
+    eval_policies: dict[str, Any] = {}
+    if "mb_float" in cal_thresholds:
+        f_th = cal_thresholds["mb_float"]
+        eval_policies["mb_float"] = make_policy(
+            "mb_float",
+            csr=csr,
+            encoder=encoder,
+            threshold=f_th,
+            config=MBPolicyConfig(pause_threshold=f_th, **hp),
+            seed=master_seed,
+        )
+    eval_policies[active_q_name] = make_policy(
+        active_q_name,
+        csr=csr,
+        encoder=encoder,
+        threshold=frozen_q_thresh,
+        config=frozen_mb_cfg,
+        seed=master_seed,
+    )
+    if "random_sparse" in cal_thresholds:
+        rs_th = cal_thresholds["random_sparse"]
+        eval_policies["random_sparse"] = make_policy(
+            "random_sparse",
+            csr=csr,
+            encoder=encoder,
+            threshold=rs_th,
+            config=MBPolicyConfig(pause_threshold=rs_th, **hp),
+            quantized=True,
+            seed=master_seed,
+        )
+    for abl_name in ("abl_no_apl", "abl_no_habituation", "abl_no_progress"):
+        if abl_name in (frozen.get("controls") or []) or any(
+            k[1] == abl_name for k in published_by_key
+        ):
+            eval_policies[abl_name] = make_policy(
+                abl_name,
+                csr=csr,
+                encoder=encoder,
+                threshold=frozen_q_thresh,
+                config=frozen_mb_cfg,
+                quantized=True,
+                seed=master_seed,
+            )
+    for bname in ALL_BASELINE_POLICIES:
+        if bname in cal_thresholds:
+            eval_policies[bname] = make_policy(
+                bname,
+                encoder=encoder,
+                threshold=cal_thresholds[bname],
+                seed=master_seed,
+            )
+
+    rewired_csrs: dict[str, Any] = {}
+    rewire_names = sorted(
+        k for k in cal_thresholds.keys() if k.startswith("rewired_seed_")
+    )
+    for r_name in rewire_names:
+        rs_idx = int(r_name.rsplit("_", 1)[-1])
+        r_seed = derive_seed(master_seed, "governor_rewire", "graph", f"seed_{rs_idx}")
+        r_csr, _ = build_rewired_mb_control(csr, seed=r_seed, control_name=r_name)
+        rewired_csrs[r_name] = r_csr
+        r_th = cal_thresholds[r_name]
+        eval_policies[r_name] = make_policy(
+            "mb_q10",
+            csr=r_csr,
+            encoder=encoder,
+            threshold=r_th,
+            config=MBPolicyConfig(pause_threshold=r_th, **hp),
+            seed=master_seed,
+        )
+
+    # Replay all policies on holdout + stress for reproduction parity check
+    replayed_outputs: dict[str, dict[str, list[dict[str, Any]]]] = {"holdout": {}, "stress": {}}
+    replayed_legacy_metrics: dict[str, dict[str, dict[str, Any]]] = {"holdout": {}, "stress": {}}
+    parity_max_diff = 0.0
+    parity_checks = 0
+    parity_mismatches: list[dict[str, Any]] = []
+
+    for split_name, eps in (("holdout", hold_eps), ("stress", stress_eps)):
+        for pname, pol in eval_policies.items():
+            outs = [score_episode(pol, ep.events) for ep in eps]
+            replayed_outputs[split_name][pname] = outs
+            leg_m = _legacy_episode_metrics(eps, outs)
+            replayed_legacy_metrics[split_name][pname] = leg_m
+
+            pub = published_by_key.get((split_name, pname))
+            if pub is not None:
+                for metric_key, pub_col in (
+                    ("recall", "recall"),
+                    ("fpr", "fpr"),
+                    ("balanced_accuracy", "balanced_accuracy"),
+                    ("wasted_steps_mean_all_raw", "wasted_steps_all"),
+                ):
+                    rep_val = leg_m.get(metric_key)
+                    pub_val = _parse_csv_float(pub.get(pub_col))
+                    if rep_val is not None and pub_val is not None:
+                        diff = abs(float(rep_val) - float(pub_val))
+                        parity_checks += 1
+                        if diff > parity_max_diff:
+                            parity_max_diff = diff
+                        if diff > 1e-4:
+                            parity_mismatches.append(
+                                {
+                                    "split": split_name,
+                                    "policy": pname,
+                                    "metric": pub_col,
+                                    "replayed": rep_val,
+                                    "published": pub_val,
+                                    "diff": diff,
+                                }
+                            )
+
+    reproduction_parity_ok = bool(parity_checks > 0 and parity_max_diff <= 1e-4)
+
+    # Load predictions.parquet if present
+    preds_path = gov_dir / "predictions.parquet"
+    preds_by_key: dict[tuple[str, str], Any] = {}
+    stored_policies: set[str] = set()
+    if preds_path.is_file():
+        for rec in read_predictions_parquet(preds_path):
+            preds_by_key[(rec.case_id, rec.policy)] = rec
+            stored_policies.add(rec.policy)
+
+    # Build legacy_vs_corrected & affected_cases
+    legacy_vs_corrected: list[dict[str, Any]] = []
+    premature_pause_cases: list[dict[str, Any]] = []
+    censored_omissions_total = 0
+    primary_cand_omissions = 0
+    inconclusive_total = 0
+    max_wasted_rounding_delta = 0.0
+
+    for split_name, eps in (("holdout", hold_eps), ("stress", stress_eps)):
+        for pname in eval_policies:
+            has_all_stored = all((ep.case.case_id, pname) in preds_by_key for ep in eps)
+            if has_all_stored:
+                source = "stored_predictions_parquet"
+                outs = []
+                for ep in eps:
+                    rec = preds_by_key[(ep.case.case_id, pname)]
+                    sc_map = rec.state_counters or {}
+                    ps = sc_map.get("pause_step")
+                    outs.append(
+                        {
+                            "predicted_pause": 1 if rec.decision == "PAUSE_LOOP" else 0,
+                            "pause_step": int(ps) if ps is not None else None,
+                            "max_score": float(rec.score or 0.0),
+                        }
+                    )
+            else:
+                source = "replayed_from_frozen_v1"
+                outs = replayed_outputs[split_name][pname]
+
+            leg_m = _legacy_episode_metrics(eps, outs)
+            cor_m = _episode_metrics(eps, outs)
+
+            pub = published_by_key.get((split_name, pname))
+            if pub is not None:
+                pub_w = _parse_csv_float(pub.get("wasted_steps_all"))
+                raw_w = leg_m.get("wasted_steps_mean_all_raw")
+                if pub_w is not None and raw_w is not None:
+                    max_wasted_rounding_delta = max(max_wasted_rounding_delta, abs(float(raw_w) - float(pub_w)))
+
+            for row in cor_m["per_episode_rows"]:
+                if row["premature_pause"]:
+                    premature_pause_cases.append(
+                        {
+                            "split": split_name,
+                            "policy": pname,
+                            "case_id": row["case_id"],
+                            "pause_step": row["pause_seq"],
+                            "onset_step": row["stall_start_seq"],
+                        }
+                    )
+                if row["omission"]:
+                    censored_omissions_total += 1
+                    if pname == active_q_name:
+                        primary_cand_omissions += 1
+                if row["inconclusive"]:
+                    inconclusive_total += 1
+
+            leg_rec = leg_m["recall"]
+            cor_rec = cor_m["recall"]
+            leg_fpr = leg_m["fpr"]
+            cor_fpr = cor_m["fpr"]
+            leg_w = leg_m["wasted_steps_mean_all_raw"]
+            cor_w = cor_m["wasted_steps_mean_all"]
+
+            legacy_vs_corrected.append(
+                {
+                    "split": split_name,
+                    "policy": pname,
+                    "provenance": _policy_provenance(pname, provenance_tag),
+                    "source": source,
+                    "n": len(eps),
+                    "legacy_recall": leg_rec,
+                    "corrected_recall": cor_rec,
+                    "delta_recall": (float(cor_rec) - float(leg_rec)) if (cor_rec is not None and leg_rec is not None) else None,
+                    "legacy_fpr": leg_fpr,
+                    "corrected_fpr": cor_fpr,
+                    "delta_fpr": (float(cor_fpr) - float(leg_fpr)) if (cor_fpr is not None and leg_fpr is not None) else None,
+                    "legacy_balanced_accuracy": leg_m["balanced_accuracy"],
+                    "corrected_balanced_accuracy": cor_m["balanced_accuracy"],
+                    "legacy_wasted_all": leg_w,
+                    "corrected_wasted_all": cor_w,
+                    "delta_wasted_all": (float(cor_w) - float(leg_w)) if (cor_w is not None and leg_w is not None) else None,
+                    "premature_pauses": int(cor_m["premature_pauses"]),
+                    "omissions": int(cor_m["omissions"]),
+                    "censored_positives": int(cor_m["censored_positives"]),
+                    "inconclusive_cases": int(cor_m["inconclusive_cases"]),
+                }
+            )
+
+    # Toy tasks replay audit if present in metrics.csv
+    toy_rows_pub = [r for r in metrics_rows if str(r.get("split", "")).startswith("toy_")]
+    if toy_rows_pub:
+        n_toy = max(int(r.get("n") or 18) for r in toy_rows_pub)
+        toy_specs = build_toy_task_specs(master_seed=master_seed, count=n_toy)
+        toy_pol_configs: list[tuple[str, str]] = [
+            ("toy_open_loop", active_q_name),
+            ("toy_open_loop", best_baseline_name),
+            ("toy_closed_loop", active_q_name),
+            ("toy_closed_loop", best_baseline_name),
+            ("toy_closed_loop", "no_governor"),
+        ]
+        for toy_split, toy_pname in toy_pol_configs:
+            pub_toy = published_by_key.get((toy_split, toy_pname))
+            if pub_toy is None:
+                continue
+            if toy_split == "toy_open_loop":
+                pol_factory = (
+                    (lambda: make_policy(active_q_name, csr=csr, encoder=encoder, threshold=frozen_q_thresh, config=frozen_mb_cfg, seed=master_seed))
+                    if toy_pname == active_q_name
+                    else (lambda: make_policy(toy_pname, encoder=encoder, threshold=cal_thresholds[toy_pname], seed=master_seed))
+                )
+                toy_res = [run_toy_task_open_loop(sp, pol_factory(), policy_name=toy_pname) for sp in toy_specs]
+            else:
+                if toy_pname == "no_governor":
+                    toy_res = [run_toy_task_closed_loop(sp, None, policy_name="no_governor") for sp in toy_specs]
+                else:
+                    pol_factory = (
+                        (lambda: make_policy(active_q_name, csr=csr, encoder=encoder, threshold=frozen_q_thresh, config=frozen_mb_cfg, seed=master_seed))
+                        if toy_pname == active_q_name
+                        else (lambda: make_policy(toy_pname, encoder=encoder, threshold=cal_thresholds[toy_pname], seed=master_seed))
+                    )
+                    toy_res = [run_toy_task_closed_loop(sp, pol_factory(), policy_name=toy_pname) for sp in toy_specs]
+            tm_cor = _toy_results_metrics(toy_res)
+            pub_rec = _parse_csv_float(pub_toy.get("recall"))
+            pub_fpr = _parse_csv_float(pub_toy.get("fpr"))
+            pub_ba = _parse_csv_float(pub_toy.get("balanced_accuracy"))
+            pub_w = _parse_csv_float(pub_toy.get("wasted_steps_all"))
+            legacy_vs_corrected.append(
+                {
+                    "split": toy_split,
+                    "policy": toy_pname,
+                    "provenance": _policy_provenance(toy_pname, provenance_tag),
+                    "source": "replayed_from_frozen_v1",
+                    "n": len(toy_res),
+                    "legacy_recall": pub_rec,
+                    "corrected_recall": tm_cor["recall"],
+                    "delta_recall": (float(tm_cor["recall"]) - float(pub_rec)) if (tm_cor["recall"] is not None and pub_rec is not None) else None,
+                    "legacy_fpr": pub_fpr,
+                    "corrected_fpr": tm_cor["fpr"],
+                    "delta_fpr": (float(tm_cor["fpr"]) - float(pub_fpr)) if (tm_cor["fpr"] is not None and pub_fpr is not None) else None,
+                    "legacy_balanced_accuracy": pub_ba,
+                    "corrected_balanced_accuracy": tm_cor["balanced_accuracy"],
+                    "legacy_wasted_all": pub_w,
+                    "corrected_wasted_all": tm_cor["wasted_steps_mean_all"],
+                    "delta_wasted_all": (
+                        float(tm_cor["wasted_steps_mean_all"]) - float(pub_w)
+                        if (tm_cor["wasted_steps_mean_all"] is not None and pub_w is not None)
+                        else None
+                    ),
+                    "premature_pauses": sum(1 for r in toy_res if r.premature_pause),
+                    "omissions": sum(1 for r in toy_res if r.omission),
+                    "censored_positives": sum(1 for r in toy_res if r.omission),
+                    "inconclusive_cases": 0,
+                }
+            )
+
+    # Rounding delta for holdout wasted_steps_reduction
+    cand_raw_w = replayed_legacy_metrics["holdout"][active_q_name]["wasted_steps_mean_all_raw"]
+    base_raw_w = (
+        replayed_legacy_metrics["holdout"][best_baseline_name]["wasted_steps_mean_all_raw"]
+        if best_baseline_name in replayed_legacy_metrics["holdout"]
+        else None
+    )
+    wasted_red_raw = (
+        (float(base_raw_w) - float(cand_raw_w)) / float(base_raw_w)
+        if (cand_raw_w is not None and base_raw_w is not None and float(base_raw_w) > 0.0)
+        else None
+    )
+    wasted_red_pub = _parse_csv_float((stage.get("metrics_summary") or {}).get("wasted_steps_reduction"))
+    wasted_red_delta = (
+        abs(float(wasted_red_raw) - float(wasted_red_pub))
+        if (wasted_red_raw is not None and wasted_red_pub is not None)
+        else None
+    )
+
+    # Step 5: Audit calibration under temporal adjudication vs legacy max_score
+    target_fpr = float((frozen.get("search_bounds") or {}).get("target_false_pause_rate", 0.05))
+    cal_audit_per_policy: dict[str, Any] = {}
+    any_cal_threshold_changed = False
+    cal_policies_to_audit = (
+        "mb_float",
+        active_q_name,
+        *ALL_BASELINE_POLICIES,
+        "random_sparse",
+        *rewire_names,
+    )
+    temporal_cal_summaries: dict[str, dict[str, Any]] = {}
+    legacy_cal_summaries: dict[str, dict[str, Any]] = {}
+    for pname in cal_policies_to_audit:
+        if pname in rewired_csrs:
+            p_factory = lambda th, rc=rewired_csrs[pname]: make_policy(
+                "mb_q10",
+                csr=rc,
+                encoder=encoder,
+                threshold=th,
+                config=MBPolicyConfig(pause_threshold=th, **hp),
+                seed=master_seed,
+            )
+        elif pname in {"mb_float", "mb_q10", "mb_q9", "random_sparse"}:
+            p_factory = lambda th, pn=pname: make_policy(
+                pn,
+                csr=csr,
+                encoder=encoder,
+                threshold=th,
+                config=MBPolicyConfig(pause_threshold=th, **hp),
+                quantized=(pn != "mb_float"),
+                seed=master_seed,
+            )
+        else:
+            p_factory = lambda th, pn=pname: make_policy(
+                pn,
+                encoder=encoder,
+                threshold=th,
+                seed=master_seed,
+            )
+        leg_cal = calibrate_threshold_on_cal(
+            p_factory, cal_eps, target_fpr=target_fpr, adjudicate_temporal=False
+        )
+        tmp_cal = calibrate_threshold_on_cal(
+            p_factory, cal_eps, target_fpr=target_fpr, adjudicate_temporal=True
+        )
+        legacy_cal_summaries[pname] = leg_cal
+        temporal_cal_summaries[pname] = tmp_cal
+        th_changed = abs(float(leg_cal["threshold"]) - float(tmp_cal["threshold"])) > 1e-9
+        if th_changed:
+            any_cal_threshold_changed = True
+        cal_audit_per_policy[pname] = {
+            "legacy_threshold": leg_cal["threshold"],
+            "temporal_threshold": tmp_cal["threshold"],
+            "threshold_changed": th_changed,
+            "legacy_cal_recall": leg_cal["cal_recall"],
+            "temporal_cal_recall": tmp_cal["cal_recall"],
+            "legacy_cal_fpr": leg_cal["cal_fpr"],
+            "temporal_cal_fpr": tmp_cal["cal_fpr"],
+            "temporal_cal_premature_pauses": tmp_cal["cal_premature_pauses"],
+        }
+
+    conv_cands = ("exact_state_counter", "cycle_detector_k", "cosine_window_8", "cosine_window_20")
+    temporal_best_base = max(
+        conv_cands,
+        key=lambda b: (
+            float(temporal_cal_summaries[b]["cal_balanced_accuracy"]),
+            float(temporal_cal_summaries[b]["cal_recall"]),
+            -float(temporal_cal_summaries[b]["cal_fpr"]),
+        ),
+    )
+
+    # Step 6: Scorecard audit
+    sc_path = parent_run_dir / "04_compare" / "scorecard.json"
+    recon_trial_path = parent_run_dir / "reconstruction_trial.json"
+    timed_recon_s: float | None = None
+    if recon_trial_path.is_file():
+        try:
+            rt_data = read_json(recon_trial_path)
+            val = rt_data.get("measured_s")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) >= 0.0:
+                timed_recon_s = round(float(val), 3)
+        except Exception:
+            timed_recon_s = None
+
+    if sc_path.is_file():
+        sc_loaded = read_scorecard_with_legacy_compat(sc_path)
+        sc_risks = sc_loaded.get("risks_and_gaps") or {}
+        scorecard_audit = {
+            "scorecard_found": True,
+            "scorecard_path": str(sc_path),
+            "pipeline_runtime_s": sc_risks.get("pipeline_runtime_s"),
+            "timed_reconstruction_s": timed_recon_s,
+            "legacy_rebuild_feasible_within_5h": sc_risks.get("rebuild_feasible_within_5h"),
+            "corrected_rebuild_feasible_within_5h": (
+                "unknown" if timed_recon_s is None else bool(timed_recon_s < 5 * 3600)
+            ),
+            "legacy_pipeline_runtime_estimator": sc_loaded.get("legacy_pipeline_runtime_estimator", True),
+        }
+    else:
+        pipe_s = round(float(stage.get("duration_s", 0.0)), 3)
+        scorecard_audit = {
+            "scorecard_found": False,
+            "scorecard_path": str(sc_path),
+            "pipeline_runtime_s": pipe_s,
+            "timed_reconstruction_s": timed_recon_s,
+            "legacy_rebuild_feasible_within_5h": None,
+            "corrected_rebuild_feasible_within_5h": (
+                "unknown" if timed_recon_s is None else bool(timed_recon_s < 5 * 3600)
+            ),
+            "legacy_pipeline_runtime_estimator": False,
+        }
+
+    omitted_from_parquet = sorted(set(eval_policies.keys()) - stored_policies)
+    repro_limitations = [
+        (
+            f"predictions.parquet stores {len(stored_policies)}/{len(eval_policies)} holdout+stress policies "
+            f"(omits {omitted_from_parquet}, plus calibration split and toy_tasks); omitted items were replayed from frozen v1."
+        ),
+        "predictions.parquet records per-episode pause_step and max_score rather than full per-event score arrays.",
+        "04_compare/scorecard.json used pipeline_runtime_s (measured_pipeline_duration_s) without a standalone timed reconstruction trial.",
+    ]
+
+    audit_payload: dict[str, Any] = {
+        "schema_version": "legacy_audit_v1",
+        "audited_utc": utc_now_iso(),
+        "legacy_run_id": str(stage.get("run_id", parent_run_dir.name)),
+        "legacy_commit_sha": str(stage.get("code_git_sha", "unknown")),
+        "legacy_provenance": provenance_tag,
+        "legacy_profile": profile,
+        "manifest_verification": {
+            "manifest_present": tm_path.is_file(),
+            "matched_cases": manifest_match_count,
+            "total_manifest_cases": len(manifest_rows),
+            "exact_match": bool(tm_path.is_file() and manifest_match_count == len(manifest_rows)),
+        },
+        "reproduction_parity_ok": reproduction_parity_ok,
+        "reproduction_parity_max_diff": parity_max_diff,
+        "reproduction_parity_checks": parity_checks,
+        "reproduction_parity_mismatches": parity_mismatches,
+        "repro_limitations": repro_limitations,
+        "affected_cases": {
+            "premature_pauses_total": len(premature_pause_cases),
+            "premature_pause_case_ids": premature_pause_cases,
+            "censored_omissions_total": censored_omissions_total,
+            "primary_candidate_omissions": primary_cand_omissions,
+            "inconclusive_total": inconclusive_total,
+            "precision_rounding_deltas": {
+                "max_wasted_all_rounding_delta": max_wasted_rounding_delta,
+                "wasted_reduction_raw": wasted_red_raw,
+                "wasted_reduction_published": wasted_red_pub,
+                "wasted_reduction_rounding_delta": wasted_red_delta,
+            },
+        },
+        "calibration_adjudication_consistency": {
+            "target_fpr": target_fpr,
+            "any_threshold_changed": any_cal_threshold_changed,
+            "legacy_best_baseline": best_baseline_name,
+            "temporal_best_baseline": temporal_best_base,
+            "best_baseline_changed": temporal_best_base != best_baseline_name,
+            "per_policy": cal_audit_per_policy,
+        },
+        "legacy_vs_corrected": legacy_vs_corrected,
+        "scorecard_audit": scorecard_audit,
+    }
+    write_json(out_path, audit_payload)
+    return audit_payload
+
+
+__all__ = [
+    "TemporalAdjudicationResult",
+    "adjudicate_temporal_episode",
+    "run_legacy_audit",
+    "run_stage",
+]

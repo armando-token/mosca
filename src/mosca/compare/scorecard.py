@@ -1643,10 +1643,23 @@ def build_scorecard(
         for p in PROJECT_ORDER
         if evidences[p].get("duration_s") is not None
     )
+    pipeline_runtime_s = round(total_measured_duration_s, 3)
+    recon_trial = _safe_read_json(run_dir / "reconstruction_trial.json")
+    timed_raw = _to_float((recon_trial or {}).get("measured_s"))
+    if timed_raw is not None and timed_raw < 0.0:
+        timed_raw = None
+    timed_reconstruction_s = round(timed_raw, 3) if timed_raw is not None else None
+    rebuild_feasible_within_5h: str | bool = (
+        "unknown" if timed_reconstruction_s is None else bool(timed_reconstruction_s < (5 * 3600))
+    )
+
     risks = {
         "five_hour_event_window_s": 5 * 3600,
-        "measured_pipeline_duration_s": round(total_measured_duration_s, 3),
-        "rebuild_feasible_within_5h": total_measured_duration_s < (5 * 3600),
+        "pipeline_runtime_s": pipeline_runtime_s,
+        "measured_pipeline_duration_s": pipeline_runtime_s,
+        "timed_reconstruction_s": timed_reconstruction_s,
+        "rebuild_feasible_within_5h": rebuild_feasible_within_5h,
+        "legacy_pipeline_runtime_estimator": False,
         "hardware_board_transfer": "pending (software-only Mac Mini evaluation; output=virtual_led is software-logged)",
         "physical_power_watts": "unmeasured",
         "cross_specimen_transfer": "pending (unilateral FlyWire v783 only)",
@@ -1666,3 +1679,28 @@ def build_scorecard(
         "factory_wake_independence": fw_independence,
         "risks_and_gaps": risks,
     }
+
+
+def read_scorecard_with_legacy_compat(path: Path | str) -> dict[str, Any]:
+    """Load a scorecard.json (including legacy files) and normalize runtime/reconstruction fields."""
+    data = read_json(path)
+    risks = dict(data.get("risks_and_gaps") or {})
+
+    if "pipeline_runtime_s" not in risks and "measured_pipeline_duration_s" in risks:
+        risks["pipeline_runtime_s"] = risks["measured_pipeline_duration_s"]
+    if "measured_pipeline_duration_s" not in risks and "pipeline_runtime_s" in risks:
+        risks["measured_pipeline_duration_s"] = risks["pipeline_runtime_s"]
+
+    has_timed_field = "timed_reconstruction_s" in risks
+    if not has_timed_field:
+        risks["timed_reconstruction_s"] = None
+        is_legacy = isinstance(risks.get("rebuild_feasible_within_5h"), bool) or (
+            "measured_pipeline_duration_s" in risks
+        )
+    else:
+        is_legacy = bool(risks.get("legacy_pipeline_runtime_estimator", False))
+
+    risks["legacy_pipeline_runtime_estimator"] = is_legacy
+    data["risks_and_gaps"] = risks
+    data["legacy_pipeline_runtime_estimator"] = is_legacy
+    return data

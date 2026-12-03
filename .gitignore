@@ -25,6 +25,7 @@ data/raw/tmp/
 data/derived/*.parquet
 data/derived/*.json
 data/derived/subgraphs/
+reports/**/interventions.jsonl
 
 # OS files
 .DS_Store

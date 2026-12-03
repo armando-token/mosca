@@ -803,14 +803,21 @@ def calibrate_threshold_on_cal(
     *,
     target_fpr: float = 0.05,
     grid_steps: int = 81,
+    adjudicate_temporal: bool = True,
+    minimize_wasted: bool = False,
 ) -> dict[str, Any]:
     """Calibrate `pause_threshold` strictly on `calibration` split to satisfy `FPR <= target_fpr`."""
     probe_policy = policy_factory(0.5)
+    ep_records: list[tuple[Any, list[int], list[float], float]] = []
     ep_scores: list[float] = []
     y_true: list[int] = []
     for ep in cal_episodes:
         out = score_episode(probe_policy, ep.events)
-        ep_scores.append(float(out["max_score"]))
+        seqs = [int(ev.seq) for ev in ep.events]
+        scores = [float(s) for s in out["scores"]]
+        max_sc = float(out["max_score"])
+        ep_records.append((ep, seqs, scores, max_sc))
+        ep_scores.append(max_sc)
         y_true.append(1 if ep.label.stalled else 0)
 
     yt = np.asarray(y_true, dtype=np.int64)
@@ -822,35 +829,102 @@ def calibrate_threshold_on_cal(
         np.concatenate(
             [
                 np.linspace(0.05, 0.99, grid_steps),
-                np.clip(sc + 1e-4, 0.01, 0.999),
+                np.clip(sc + 1e-4, 0.01, 0.999) if sc.size > 0 else np.zeros(0, dtype=np.float64),
             ]
         )
     )
 
-    best_feasible: tuple[float, float, float, float] | None = None
-    best_fallback: tuple[float, float, float, float] | None = None
-    for th in candidates:
-        pred = (sc >= th).astype(np.int64)
-        fpr = float(np.mean(pred[neg_mask])) if np.any(neg_mask) else 0.0
-        recall = float(np.mean(pred[pos_mask])) if np.any(pos_mask) else 0.0
-        ba = 0.5 * (recall + (1.0 - fpr))
-        if fpr <= target_fpr + 1e-12:
-            # Maximize recall, then BA, then higher threshold margin
-            key = (recall, ba, float(th))
-            if best_feasible is None or key > (best_feasible[1], best_feasible[2], best_feasible[0]):
-                best_feasible = (float(th), recall, ba, fpr)
-        fb_key = (-fpr, recall, ba)
-        if best_fallback is None or fb_key > (-best_fallback[3], best_fallback[1], best_fallback[2]):
-            best_fallback = (float(th), recall, ba, fpr)
+    if not adjudicate_temporal:
+        best_feasible: tuple[float, float, float, float] | None = None
+        best_fallback: tuple[float, float, float, float] | None = None
+        for th in candidates:
+            pred = (sc >= th).astype(np.int64)
+            fpr = float(np.mean(pred[neg_mask])) if np.any(neg_mask) else 0.0
+            recall = float(np.mean(pred[pos_mask])) if np.any(pos_mask) else 0.0
+            ba = 0.5 * (recall + (1.0 - fpr))
+            if fpr <= target_fpr + 1e-12:
+                key = (recall, ba, float(th))
+                if best_feasible is None or key > (best_feasible[1], best_feasible[2], best_feasible[0]):
+                    best_feasible = (float(th), recall, ba, fpr)
+            fb_key = (-fpr, recall, ba)
+            if best_fallback is None or fb_key > (-best_fallback[3], best_fallback[1], best_fallback[2]):
+                best_fallback = (float(th), recall, ba, fpr)
 
-    chosen = best_feasible if best_feasible is not None else best_fallback
-    assert chosen is not None
+        chosen = best_feasible if best_feasible is not None else best_fallback
+        assert chosen is not None
+        return {
+            "threshold": round(chosen[0], 6),
+            "cal_recall": round(chosen[1], 6),
+            "cal_balanced_accuracy": round(chosen[2], 6),
+            "cal_fpr": round(chosen[3], 6),
+            "adjudicate_temporal": False,
+            "feasible_target_fpr": best_feasible is not None,
+        }
+
+    from mosca.governor.eval import adjudicate_temporal_episode
+
+    best_t_feasible: tuple[tuple[float, ...], float, float, float, float, float, int, int] | None = None
+    best_t_fallback: tuple[tuple[float, ...], float, float, float, float, float, int, int] | None = None
+
+    for th in candidates:
+        th_f = float(th)
+        preds_list: list[int] = []
+        wasted_list: list[float] = []
+        delay_list: list[float] = []
+        prem_cnt = 0
+        omis_cnt = 0
+        for ep, seqs, scores, _ in ep_records:
+            pause_seq = next((s for s, sv in zip(seqs, scores) if sv >= th_f), None)
+            horizon_exc = (seqs[-1] + 1) if seqs else None
+            adj = adjudicate_temporal_episode(
+                case_id=ep.case.case_id,
+                event_seqs=seqs,
+                stalled=bool(ep.label.stalled),
+                stall_start_seq=ep.onset_step,
+                horizon_exclusive_seq=horizon_exc,
+                pause_seq=pause_seq,
+            )
+            preds_list.append(int(adj.predicted_positive))
+            wasted_list.append(float(adj.wasted_steps))
+            if adj.delay_steps is not None:
+                delay_list.append(float(adj.delay_steps))
+            if adj.premature_pause:
+                prem_cnt += 1
+            if adj.omission:
+                omis_cnt += 1
+
+        pred_arr = np.asarray(preds_list, dtype=np.int64)
+        fpr = float(np.mean(pred_arr[neg_mask])) if np.any(neg_mask) else 0.0
+        recall = float(np.mean(pred_arr[pos_mask])) if np.any(pos_mask) else 0.0
+        ba = 0.5 * (recall + (1.0 - fpr))
+        wasted_mean = float(np.mean(wasted_list)) if wasted_list else 0.0
+        delay_mean = float(np.mean(delay_list)) if delay_list else float("inf")
+
+        if minimize_wasted:
+            key = (-wasted_mean, -delay_mean, recall, ba, th_f)
+            fb_key = (-fpr, -wasted_mean, recall, ba, th_f)
+        else:
+            key = (recall, ba, th_f)
+            fb_key = (-fpr, recall, ba, th_f)
+
+        if fpr <= target_fpr + 1e-12:
+            if best_t_feasible is None or key > best_t_feasible[0]:
+                best_t_feasible = (key, th_f, recall, ba, fpr, wasted_mean, prem_cnt, omis_cnt)
+        if best_t_fallback is None or fb_key > best_t_fallback[0]:
+            best_t_fallback = (fb_key, th_f, recall, ba, fpr, wasted_mean, prem_cnt, omis_cnt)
+
+    chosen_t = best_t_feasible if best_t_feasible is not None else best_t_fallback
+    assert chosen_t is not None
     return {
-        "threshold": round(chosen[0], 6),
-        "cal_recall": round(chosen[1], 6),
-        "cal_balanced_accuracy": round(chosen[2], 6),
-        "cal_fpr": round(chosen[3], 6),
-        "feasible_target_fpr": best_feasible is not None,
+        "threshold": round(chosen_t[1], 6),
+        "cal_recall": round(chosen_t[2], 6),
+        "cal_balanced_accuracy": round(chosen_t[3], 6),
+        "cal_fpr": round(chosen_t[4], 6),
+        "cal_wasted_steps_mean_all": chosen_t[5],
+        "cal_premature_pauses": chosen_t[6],
+        "cal_omissions": chosen_t[7],
+        "adjudicate_temporal": True,
+        "feasible_target_fpr": best_t_feasible is not None,
     }
 
 

@@ -360,12 +360,20 @@ def _render_decision_md(
             ]
         )
 
+    timed_s = risks.get("timed_reconstruction_s")
+    timed_display = f"{timed_s} s" if timed_s is not None else "NA (no timed reconstruction trial)"
+    pipe_s = risks.get("pipeline_runtime_s", risks.get("measured_pipeline_duration_s"))
     lines.extend(
         [
             "",
             "## 7. Riesgos de Reconstrucción (ventana de 5 horas) y Brecha de Hardware",
             "",
-            f"- **Ventana del evento:** `5 h` (`{risks['five_hour_event_window_s']} s`) vs duración medida total de tubería: `{risks['measured_pipeline_duration_s']} s` (`rebuild_feasible_within_5h={risks['rebuild_feasible_within_5h']}`).",
+            (
+                f"- **Ventana del evento:** `5 h` (`{risks['five_hour_event_window_s']} s`) | "
+                f"**`pipeline_runtime_s`:** `{pipe_s} s` | "
+                f"**`timed_reconstruction_s`:** `{timed_display}` "
+                f"(`rebuild_feasible_within_5h={risks['rebuild_feasible_within_5h']}`)."
+            ),
             f"- **Transferencia a placa física:** `{risks['hardware_board_transfer']}`.",
             f"- **Potencia física:** `{risks['physical_power_watts']}`.",
             f"- **Generalización entre especímenes:** `{risks['cross_specimen_transfer']}`.",
